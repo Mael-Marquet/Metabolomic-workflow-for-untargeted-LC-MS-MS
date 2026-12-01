@@ -11937,6 +11937,7 @@ run_heatmap_analysis <- function(stats_matrix, metadata_hypo, hypo_name, paths, 
 
 #' Scale a PLS/OPLS training set and apply its parameters to the test set.
 #' Uses the same definitions as perform_data_scaling(), including MAD constant = 1.
+#' 
 scale_plsda_split <- function(X_train, scaling_method, X_test = NULL) {
   X_train <- as.matrix(X_train)
   keep <- setdiff(seq_len(ncol(X_train)), caret::nearZeroVar(X_train))
@@ -11967,6 +11968,7 @@ scale_plsda_split <- function(X_train, scaling_method, X_test = NULL) {
 
 #' Repeated stratified train/test validation and VIP selection frequency.
 #' Component selection and feature filtering use only the training samples.
+
 validate_plsda <- function(X, Y, scaling_method, VIP_score_threshold,
                            opls = FALSE, n_resamples = 100L, train_fraction = 0.8,
                            seed = 31L) {
@@ -13283,8 +13285,12 @@ run_vip_boxplot <- function(pre_scaled_matrix, matrix_choice, metadata_hypo,
       feats <- as.character(vip_df()$feature)
       
       pre_scaled_matrix %>%
-        dplyr::select(dplyr::all_of(c(hypo_name, feats))) %>%
-        tidyr::pivot_longer(-dplyr::all_of(hypo_name), names_to = "feature", values_to = "value") %>%
+        dplyr::select(dplyr::all_of(c("Sample", hypo_name, feats))) %>%
+        tidyr::pivot_longer(
+          -dplyr::all_of(c("Sample", hypo_name)),
+          names_to = "feature",
+          values_to = "value"
+        ) %>%
         dplyr::mutate(
           feature = factor(feature, levels = levels(vip_df()$feature)),
           !!hypo_name := factor(.data[[hypo_name]], levels = groups)
