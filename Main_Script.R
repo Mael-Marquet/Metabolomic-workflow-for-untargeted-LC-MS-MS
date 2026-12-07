@@ -192,8 +192,7 @@ defaults = list()
 standards <- get_standards(defaults)
 
 if (is.null(standards)) {
-  message("Standards input canceled by user.")
-  return(NULL)
+  standards <- list()
 }
 
 

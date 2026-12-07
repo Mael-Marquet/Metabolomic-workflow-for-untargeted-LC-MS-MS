@@ -468,14 +468,14 @@ get_standards <- function(defaults = list()) {
     sidebarLayout(
       sidebarPanel(
         numericInput("n_std", tags$span(style = "font-weight:bold; font-size:20px;",
-                                        "Number of standards in your study :"), value = length(defaults), min = 1, step = 1),
+                                        "Number of standards in your study :"), value = length(defaults), min = 0, step = 1),
         uiOutput("standards_ui"),
         actionButton("submit", "Submit", class = "btn-success")
       ),
       mainPanel(
         h4(tags$b("Usage")),
         p("Here, standards are used to verify peak picking, alignment and grouping. On their own, they do not provide a complete picture of the compounds, but they do give a rough idea. It is therefore advisable to distribute the standards across the entire m/z range of the measurements."),
-        p("If you do not have any internal standards, this does not affect the rest of the workflow (although it is recommended). Please simply leave at least one standard."),
+        p("If you do not have any internal standards, this does not affect the rest of the workflow (although it is recommended). Enter 0 to skip standard checks."),
         br(),
         h4("Parameter Description"),
         tags$b("Standard name"),
@@ -493,8 +493,9 @@ get_standards <- function(defaults = list()) {
   server <- function(input, output, session) {
     output$standards_ui <- renderUI({
       n <- input$n_std
+      req(n >= 0)
       std_names <- names(defaults)
-      lapply(1:n, function(i) {
+      lapply(seq_len(n), function(i) {
         std <- if(i <= length(defaults)) std_names[i] else paste0("Standard_", i)
         tagList(
           textInput(paste0("name_", i), "Standard Name :", value = std),
@@ -510,8 +511,9 @@ get_standards <- function(defaults = list()) {
     
     observeEvent(input$submit, {
       n <- input$n_std
+      req(n >= 0)
       res <- list()
-      for(i in 1:n){
+      for (i in seq_len(n)) {
         name <- input[[paste0("name_", i)]]
         res[[name]] <- list(
           rt = c(input[[paste0("rt_min_", i)]], input[[paste0("rt_max_", i)]]),
@@ -560,18 +562,20 @@ perform_peak_picking_centwave <- function(file_list_tot, param_folder, defaults 
   
   check_ppm_dispersion <- function(xdata, rt_range, mz_range, iso_ppm, roi_gap_ppm = 3) {
     
-    eic <- chromatogram(xdata, rt = rt_range, mz = mz_range, aggregationFun = "max")
+    broad <- xdata |> filterMsLevel(1L) |> filterRt(rt_range)
+    if (!length(broad)) return(list(ppm = NA_real_))
     
-    broad <- xdata |> filterMsLevel(1L) |> filterRt(rt_range) |> filterMz(mz_range)
-    pks <- as(broad, "data.frame")
-    if (nrow(pks) == 0) return(list(ppm = NA, eic = eic, apex_pks = pks, roi_cor = NULL))
+    pks <- as(filterMz(broad, mz_range), "data.frame")
+    if (!NROW(pks)) return(list(ppm = NA_real_))
+    pks <- pks[is.finite(pks$i) & pks$i > 0, , drop = FALSE]
+    if (!nrow(pks)) return(list(ppm = NA_real_))
     apex_mz <- pks$mz[which.max(pks$i)]
     
     # zoom around apex_mz directly from pks (already loaded) instead of re-filtering xdata
     
     window <- apex_mz * iso_ppm * 1e-6
     apex_pks <- pks[pks$mz >= apex_mz - window & pks$mz <= apex_mz + window, ]
-    if (nrow(apex_pks) == 0) return(list(ppm = NA, eic = eic, apex_pks = apex_pks, roi_cor = NULL))
+    if (!nrow(apex_pks)) return(list(ppm = NA_real_))
     
     apex_pks <- do.call(rbind, lapply(split(apex_pks, apex_pks$rt), function(z) z[which.max(z$i), ]))
     ppm_obs <- diff(quantile(apex_pks$mz, probs = c(0.05, 0.95))) / mean(apex_pks$mz) * 1e6
@@ -598,6 +602,7 @@ perform_peak_picking_centwave <- function(file_list_tot, param_folder, defaults 
       )
     }
     
+    eic <- chromatogram(xdata, rt = rt_range, mz = mz_range, aggregationFun = "max")
     list(ppm = unname(ppm_obs), eic = eic, apex_pks = apex_pks, roi_cor = roi_cor)
   }
   
@@ -631,7 +636,10 @@ perform_peak_picking_centwave <- function(file_list_tot, param_folder, defaults 
     log_intensity[!is.finite(log_intensity)] <- min(log_intensity[is.finite(log_intensity)])
     intensity_palette <- colorRampPalette(c("blue", "cyan", "green", "yellow", "orange", "red"))(256)
     intensity_breaks <- seq(min(log_intensity), max(log_intensity), length.out = 257)
-    point_color_by_intensity <- intensity_palette[cut(log_intensity, breaks = intensity_breaks, include.lowest = TRUE, labels = FALSE)]
+    point_color_by_intensity <- intensity_palette[1]
+    if (!anyDuplicated(intensity_breaks)) {
+      point_color_by_intensity <- intensity_palette[cut(log_intensity, breaks = intensity_breaks, include.lowest = TRUE, labels = FALSE)]
+    }
     plot(d$apex_pks$rt, d$apex_pks$mz, pch = 19, cex = 0.7, col = point_color_by_intensity,
          xlab = "Retention time (s)", ylab = "m/z",
          main = paste0("mass peaks (intensity) - ", std_name, " (", round(d$ppm, 1), " ppm)"))
@@ -677,6 +685,12 @@ perform_peak_picking_centwave <- function(file_list_tot, param_folder, defaults 
   
   review_ppm_dispersion <- function(xdata, standards) {
     
+    if (!length(standards)) return(list())
+    
+    register(SerialParam())
+    initial_diag <- lapply(standards, function(s) check_ppm_dispersion(xdata, s$rt, s$mz, 15, 3))
+    if (!any(vapply(initial_diag, function(d) is.finite(d$ppm), logical(1)))) return(list())
+    
     ui <- fluidPage(
       titlePanel("Interactive plot of m/z (ppm) distribution for internal standards"),
       sidebarLayout(
@@ -701,8 +715,6 @@ perform_peak_picking_centwave <- function(file_list_tot, param_folder, defaults 
     
     server <- function(input, output, session) {
       
-      register(SerialParam())
-      
       # Recomputed each time iso_ppm changes -> this is the "loop" the operator explores
       
       iso_ppm_db <- debounce(reactive(input$iso_ppm), 5000)
@@ -710,9 +722,8 @@ perform_peak_picking_centwave <- function(file_list_tot, param_folder, defaults 
       
       ppm_diag_reactive <- reactive({
         req(iso_ppm_db(), roi_gap_db())
-        res <- lapply(standards, function(s) check_ppm_dispersion(xdata, s$rt, s$mz, iso_ppm_db(), roi_gap_db()))
-        names(res) <- names(standards)
-        res
+        if (iso_ppm_db() == 15 && roi_gap_db() == 3) return(initial_diag)
+        lapply(standards, function(s) check_ppm_dispersion(xdata, s$rt, s$mz, iso_ppm_db(), roi_gap_db()))
       })
       
       
@@ -742,8 +753,8 @@ perform_peak_picking_centwave <- function(file_list_tot, param_folder, defaults 
       })
       
       output$diag_plot <- renderPlot({
-        d <- ppm_diag_reactive()[[input$std_sel]]
-        if (is.null(d) || nrow(d$apex_pks) == 0) {
+        d <- ppm_diag_reactive()[[req(input$std_sel)]]
+        if (is.null(d) || !is.finite(d$ppm)) {
           plot.new(); title(paste("No data points for ", input$std_sel))
           return(invisible())
         }
@@ -767,7 +778,7 @@ perform_peak_picking_centwave <- function(file_list_tot, param_folder, defaults 
         d <- ppm_diag_reactive()
         plots <- list()
         for (std in names(d)) {
-          if (nrow(d[[std]]$apex_pks) == 0) next
+          if (!is.finite(d[[std]]$ppm)) next
           plot_ppm_diag(std, d[[std]])
           plots[[std]] <- recordPlot()
         }
@@ -793,11 +804,8 @@ perform_peak_picking_centwave <- function(file_list_tot, param_folder, defaults 
   result_ppm_dispersion <- review_ppm_dispersion(xdata, standards)
   if (is.null(result_ppm_dispersion)) { message("Stopped by user.") ; return(NULL) }
   
-  ppm_Centwave <- result_ppm_dispersion$ppm_Centwave
-  ppm_diag_standard <- result_ppm_dispersion$ppm_diag
-  ppm_diag_plots <- result_ppm_dispersion$plots
-  
-  defaults$ppm <- ppm_Centwave
+  ppm_diag_plots <- result_ppm_dispersion$plots %||% list()
+  if (length(result_ppm_dispersion)) defaults$ppm <- result_ppm_dispersion$ppm_Centwave
   
   # Get CentWave parameters
   
@@ -1163,6 +1171,8 @@ perform_peak_picking_centwave <- function(file_list_tot, param_folder, defaults 
   
   plot_standards <- function(xdata_peaks, standards) {
     
+    if (!length(standards)) return(list())
+    
     n_files <- length(fileNames(xdata_peaks))
     cols <- viridis(n_files)
     
@@ -1170,37 +1180,50 @@ perform_peak_picking_centwave <- function(file_list_tot, param_folder, defaults 
     
     for (std in names(standards)) {
       
+      rt <- standards[[std]]$rt
+      mz <- standards[[std]]$mz
+      plot_title <- paste("Standard :", std, "- After Peak Picking")
+      xlab <- "Retention time (s)"
+      ylab <- expression(italic(m)/z)
+      peaks <- chromPeaks(xdata_peaks, rt = rt, mz = mz, msLevel = 1L)
+      no_peaks <- NROW(peaks) == 0L
+      
       # Create a new plot for each standard
       
-      plotChromPeaks(
-        xdata_peaks,
-        file = 1,
-        col = cols[1],
-        xlim = standards[[std]]$rt,
-        ylim = standards[[std]]$mz,
-        main = paste("Standard :", std, "- After Peak Picking"),
-        xlab = "Retention time (s)",
-        ylab = expression(italic(m)/z)
-      )
-      
-      # Add other files if they exist
-      
-      if (n_files > 1) {
-        for (i in 2:n_files) {
-          plotChromPeaks(
-            xdata_peaks,
-            file = i,
-            col = cols[i],
-            xlim = standards[[std]]$rt,
-            ylim = standards[[std]]$mz,
-            add = TRUE
-          )
+      if (no_peaks) {
+        plot(NA, xlim = rt, ylim = mz, xlab = xlab, ylab = ylab, main = plot_title)
+      } else {
+        plotChromPeaks(
+          xdata_peaks,
+          file = 1,
+          col = cols[1],
+          xlim = rt,
+          ylim = mz,
+          main = plot_title,
+          xlab = xlab,
+          ylab = ylab
+        )
+        
+        # Add other files if they exist
+        
+        if (n_files > 1) {
+          for (i in 2:n_files) {
+            plotChromPeaks(
+              xdata_peaks,
+              file = i,
+              col = cols[i],
+              xlim = rt,
+              ylim = mz,
+              add = TRUE
+            )
+          }
         }
       }
       
       # Add theoretical m/z line and legend
       
       abline(h = standards[[std]]$theo, lty = 2, lwd = 2, col = "black")
+      if (no_peaks) text(mean(rt), mean(mz), "No peaks detected")
       legend("topright",
              legend = paste("Theoretical m/z =", standards[[std]]$theo),
              lty = 2, lwd = 2, col = "black", bty = "n")
@@ -1550,6 +1573,8 @@ perform_obiwarp_alignment <- function(xdata_peaks, qc_names, param_folder, stand
   
   plot_align_standards <- function(xdata_peaks, standards) {
     
+    if (!length(standards)) return(list())
+    
     n_files <- length(fileNames(xdata_peaks))
     cols <- viridis(n_files)
     
@@ -1557,36 +1582,49 @@ perform_obiwarp_alignment <- function(xdata_peaks, qc_names, param_folder, stand
     
     for (std in names(standards)) {
       
+      rt <- standards[[std]]$rt
+      mz <- standards[[std]]$mz
+      plot_title <- paste("Standard :", std, "- After Alignment")
+      xlab <- "Retention time (s)"
+      ylab <- expression(italic(m)/z)
+      peaks <- chromPeaks(xdata_peaks, rt = rt, mz = mz, msLevel = 1L)
+      no_peaks <- NROW(peaks) == 0L
+      
       # Create a new plot for each standard
-      plotChromPeaks(
-        xdata_peaks,
-        file = 1,
-        col = cols[1],
-        xlim = standards[[std]]$rt,
-        ylim = standards[[std]]$mz,
-        main = paste("Standard :", std, "- After Alignment"),
-        xlab = "Retention time (s)",
-        ylab = expression(italic(m)/z)
-      )
-      
-      # Add other files if they exist
-      
-      if (n_files > 1) {
-        for (i in 2:n_files) {
-          plotChromPeaks(
-            xdata_peaks,
-            file = i,
-            col = cols[i],
-            xlim = standards[[std]]$rt,
-            ylim = standards[[std]]$mz,
-            add = TRUE
-          )
+      if (no_peaks) {
+        plot(NA, xlim = rt, ylim = mz, xlab = xlab, ylab = ylab, main = plot_title)
+      } else {
+        plotChromPeaks(
+          xdata_peaks,
+          file = 1,
+          col = cols[1],
+          xlim = rt,
+          ylim = mz,
+          main = plot_title,
+          xlab = xlab,
+          ylab = ylab
+        )
+        
+        # Add other files if they exist
+        
+        if (n_files > 1) {
+          for (i in 2:n_files) {
+            plotChromPeaks(
+              xdata_peaks,
+              file = i,
+              col = cols[i],
+              xlim = rt,
+              ylim = mz,
+              add = TRUE
+            )
+          }
         }
       }
       
       # Add theoretical m/z line and legend
       
       abline(h = standards[[std]]$theo, lty = 2, lwd = 2, col = "black")
+      if (no_peaks) text(mean(rt), mean(mz), "No peaks detected")
       legend("topright",
              legend = paste("Theoretical m/z =", standards[[std]]$theo),
              lty = 2, lwd = 2, col = "black", bty = "n")
@@ -1896,6 +1934,14 @@ perform_feature_grouping <- function(xdata_aligned, metadata_table, param_folder
     
     for (std in names(standards)) {
       
+      rt <- standards[[std]]$rt
+      mz <- standards[[std]]$mz
+      plot_title <- paste("Standard :", std, "- Grouping")
+      xlab <- "Retention time (s)"
+      ylab <- expression(italic(m)/z)
+      peaks <- chromPeaks(xdata_grouped, rt = rt, mz = mz, msLevel = 1L)
+      no_peaks <- NROW(peaks) == 0L
+      
       # Subset features in the window
       
       fd_sub <- fd[
@@ -1908,33 +1954,37 @@ perform_feature_grouping <- function(xdata_aligned, metadata_table, param_folder
       n_files <- length(fileNames(xdata_grouped))
       cols <- viridis(n_files)
       
-      plotChromPeaks(
-        xdata_grouped,
-        file = 1,
-        col = cols[1],
-        xlim = standards[[std]]$rt,
-        ylim = standards[[std]]$mz,
-        xlab = "Retention time (s)",
-        ylab = expression(italic(m)/z),
-        main = paste("Standard :", std, "- Grouping")
-      )
-      
-      if (n_files > 1) {
-        for (i in 2:n_files) {
-          plotChromPeaks(
-            xdata_grouped,
-            file = i,
-            col = cols[i],
-            xlim = standards[[std]]$rt,
-            ylim = standards[[std]]$mz,
-            add = TRUE
-          )
+      if (no_peaks) {
+        plot(NA, xlim = rt, ylim = mz, xlab = xlab, ylab = ylab, main = plot_title)
+      } else {
+        plotChromPeaks(
+          xdata_grouped,
+          file = 1,
+          col = cols[1],
+          xlim = rt,
+          ylim = mz,
+          xlab = xlab,
+          ylab = ylab,
+          main = plot_title
+        )
+        
+        if (n_files > 1) {
+          for (i in 2:n_files) {
+            plotChromPeaks(
+              xdata_grouped,
+              file = i,
+              col = cols[i],
+              xlim = rt,
+              ylim = mz,
+              add = TRUE
+            )
+          }
         }
       }
       
       # Add features if any
       
-      if (nrow(fd_sub) > 0) {
+      if (!no_peaks && nrow(fd_sub) > 0) {
         points(fd_sub$rtmed, fd_sub$mzmed, pch = 4, col = "red", lwd = 2, cex = 1.2)
         
         for (r in seq_len(nrow(fd_sub))) {
@@ -1951,6 +2001,7 @@ perform_feature_grouping <- function(xdata_aligned, metadata_table, param_folder
       # Add theoretical m/z line and legend
       
       abline(h = standards[[std]]$theo, lty = 2, lwd = 2, col = "black")
+      if (no_peaks) text(mean(rt), mean(mz), "No peaks detected")
       legend(
         "topright",
         legend = c(
@@ -1980,11 +2031,13 @@ perform_feature_grouping <- function(xdata_aligned, metadata_table, param_folder
     density_plots <- list()
     
     for (std in names(standards)) {
+      rt <- standards[[std]]$rt
+      mz <- standards[[std]]$mz
+      peaks <- chromPeaks(xdata_grouped, rt = rt, mz = mz, msLevel = 1L)
+      eic <- if (NROW(peaks) > 0L) chromatogram(xdata_grouped, rt = rt, mz = mz)
       
-      eic <- chromatogram(xdata_grouped, rt = standards[[std]]$rt, mz = standards[[std]]$mz)
-      
-      if (!any(hasChromPeaks(eic))) {
-        warning(paste("No peaks for standard", std, "- skipped"))
+      if (is.null(eic) || !any(hasChromPeaks(eic))) {
+        message(paste("No peaks for standard", std, "- skipped"))
         next
       }
       
@@ -3482,6 +3535,8 @@ create_individual_standard_pdfs <- function(peak_picking_results,
                                             chart_folder,
                                             standards) {
   
+  if (!length(standards)) return(list())
+  
   output_dir <- file.path(chart_folder, "1_Pre-processing")
   
   pdf_paths <- list()
@@ -3499,43 +3554,43 @@ create_individual_standard_pdfs <- function(peak_picking_results,
     
     pdf(pdf_path, width = 24, height = 12)
     
-    # Set up 4x1 layout
-    
-    par(mfrow = c(3, 1), mar = c(4, 4, 6, 1))
-    
-    # Peak Picking plot
-    
-    if (!is.null(peak_picking_results$standard_plots_PP[[std]])) {
-      replayPlot(peak_picking_results$standard_plots_PP[[std]])
-      mtext("Peak Picking", side = 3, line = -2, cex = 0.9)
-    } else {
-      plot.new()
-      text(0.5, 0.5, "No Peak Picking Plot", cex = 1.2, col = "gray")
-    }
-    
-    # Alignment plot
-    
-    if (!is.null(alignment_results$standard_plots_align[[std]])) {
-      replayPlot(alignment_results$standard_plots_align[[std]])
-      mtext("Alignment", side = 3, line = -2, cex = 0.9)
-    } else {
-      plot.new()
-      text(0.5, 0.5, "No Alignment Plot", cex = 1.2, col = "gray")
-    }
-    
-    # Grouping plot
-    
-    if (!is.null(grouping_results$grouping_plots[[std]])) {
-      replayPlot(grouping_results$grouping_plots[[std]])
-      mtext("Grouping", side = 3, line = -2, cex = 0.9)
-    } else {
-      plot.new()
-      text(0.5, 0.5, "No Grouping Plot", cex = 1.2, col = "gray")
-    }
-    
-    # Close PDF device
-    
-    dev.off()
+    tryCatch({
+      # Set up 4x1 layout
+      
+      par(mfrow = c(3, 1), mar = c(4, 4, 6, 1))
+      
+      # Peak Picking plot
+      
+      if (!is.null(peak_picking_results$standard_plots_PP[[std]])) {
+        replayPlot(peak_picking_results$standard_plots_PP[[std]])
+        mtext("Peak Picking", side = 3, line = -2, cex = 0.9)
+      } else {
+        plot.new()
+        text(0.5, 0.5, "No Peak Picking Plot", cex = 1.2, col = "gray")
+      }
+      
+      # Alignment plot
+      
+      if (!is.null(alignment_results$standard_plots_align[[std]])) {
+        replayPlot(alignment_results$standard_plots_align[[std]])
+        mtext("Alignment", side = 3, line = -2, cex = 0.9)
+      } else {
+        plot.new()
+        text(0.5, 0.5, "No Alignment Plot", cex = 1.2, col = "gray")
+      }
+      
+      # Grouping plot
+      
+      if (!is.null(grouping_results$grouping_plots[[std]])) {
+        replayPlot(grouping_results$grouping_plots[[std]])
+        mtext("Grouping", side = 3, line = -2, cex = 0.9)
+      } else {
+        plot.new()
+        text(0.5, 0.5, "No Grouping Plot", cex = 1.2, col = "gray")
+      }
+    }, error = function(e) {
+      message(sprintf("Could not write the PDF for standard '%s': %s", std, conditionMessage(e)))
+    }, finally = dev.off())
   }
   
   return(pdf_paths)
@@ -3919,12 +3974,9 @@ filter_by_blank <- function(input_data, blank_names, sample_names, qc_names,
 
 plot_standard_intensity_injection <- function(input_data, feature_metadata, metadata_table, standards, param_folder, data_folder) {
   
-  df_standards <- tryCatch(
-    prepare_standard_data(input_data, feature_metadata, metadata_table, standards),
-    error = function(e) stop(e$message)
-  )
-  
+  df_standards <- prepare_standard_data(input_data, feature_metadata, metadata_table, standards)
   n_standards <- length(df_standards)
+  if (n_standards == 0L) return(NULL)
   
   # Shiny UI
   
@@ -4152,6 +4204,8 @@ plot_standard_intensity_injection <- function(input_data, feature_metadata, meta
 
 prepare_standard_data <- function(input_data, feature_metadata, metadata_table, standards) {
   
+  if (!length(standards) || !nrow(input_data)) return(list())
+  
   # Rownames : change to name_code
   
   input_data <- input_data %>%
@@ -4190,19 +4244,14 @@ prepare_standard_data <- function(input_data, feature_metadata, metadata_table, 
       dplyr::filter(rt >= std$rt[1] & rt <= std$rt[2],
                     mz >= std$mz[1] & mz <= std$mz[2])
     
-    # Fallback : m/z window only
-    
     if (nrow(candidates) == 0L) {
-      warning(sprintf(
-        "Standard '%s': no feature in RT + m/z window — falling back to m/z window only.",
-        std_name
-      ))
+      message(sprintf("Standard '%s': no feature in the RT and m/z window. Falling back to m/z only.", std_name))
       candidates <- feature_index %>%
         dplyr::filter(mz >= std$mz[1] & mz <= std$mz[2])
     }
     
     if (nrow(candidates) == 0L) {
-      warning(sprintf("Standard '%s': no feature found — skipping.", std_name))
+      message(sprintf("Standard '%s': no feature found.", std_name))
       return(NULL)
     }
     
@@ -4225,12 +4274,7 @@ prepare_standard_data <- function(input_data, feature_metadata, metadata_table, 
   })
   
   names(result) <- names(standards)
-  result <- result[!sapply(result, is.null)]
-  
-  if (length(result) == 0L)
-    stop("No feature could be matched to any standard.")
-  
-  result
+  result[!vapply(result, is.null, logical(1))]
 }
 
 ########################################################################################################################
