@@ -1988,7 +1988,7 @@ perform_feature_grouping <- function(xdata_aligned, metadata_table, param_folder
         next
       }
       
-      plotChromPeakDensity(eic, simulate = FALSE)
+      plotChromPeakDensity(eic, param = pdp, simulate = !hasFeatures(eic))
       title(main = paste("Standard :", std, "- Density (actual grouping, bw =", pdp_params$bw, ")"))
       density_plots[[std]] <- recordPlot()
     }
@@ -2314,985 +2314,614 @@ perform_gap_filling <- function(xdata_grouped, data_folder, param_folder) {
 ########################################################################################################################
 ########################################################################################################################
 
-#' @param xdata_filled XCMSnExp object after gap filling
-#' @param data_folder Folder path to save the peak filled summary
-#' @param param_folder Folder path to save parameters
-#' @param blank_names Character vector of blank sample names
-#' @param qc_names Character vector of QC sample names
-#' @param adduct_table Optional data.frame of adducts (see \code{.fa_default_adducts}); 
-#'   NULL uses the built-in table
-#' @param params Optional named list overriding \code{.fa_default_params()} entries
-#' @param use_shiny Logical; if TRUE, opens Shiny apps to edit parameters and choose
-#'   merges interactively
-#' @param output_subdir Subfolder (under data_folder/param_folder) where results are written
-#' @return A list with \code{feature_definitions} (annotated), \code{annotation}, raw /
-#'   detected / merged / representative intensity matrices, \code{summary} and \code{params}
-
-# =============================================================================
-# 1. Parameters, all modified in a single place
-# =============================================================================
-.fa_default_params <- function() {
-  list(
-    polarity = "pos",
-    ppm = 5,                         # relative tolerance, on the observed m/z
-    mz_abs_tol = 0.001,              # absolute floor in Da on the observed m/z
-    rt_tol = 2,                      # seconds
-    cor_threshold = 0.85,            # Pearson on log2, samples excluding blanks/QC
-    min_common_samples = 5L,         # never lowered automatically
-    cor_use_filled = TRUE,           # FALSE = correlation on detected peaks only
-    dup_ppm = 5,
-    dup_rt_tol = 2,
-    dup_cor = 0.98,
-    max_isotopes = 3L,
-    iso_cor_threshold = 0.75,
-    charges = c(1L, 2L),
-    iso_ratio_factor = 1.5,          # heuristic filter, not a validation probability
-    search_heavy_m2 = TRUE,
-    heavy_max_ratio = 2.5,
-    primary_rule = "prior",          # "prior" or "intensity"
-    require_monomer = TRUE,
-    use_eic = FALSE,
-    eic_threshold = 0.7,
-    eic_n = 2L,
-    eic_on_error = "stop",           # "warn" explicitly allows the fallback
-    merge_duplicates = TRUE,         # coalescence, never a sum of duplicates
-    merge_isotopes = TRUE,
-    merge_adducts = TRUE,
-    max_candidate_pairs = 5000000L,  # memory safeguards, not scientific thresholds
-    max_component_size = 3000L
-  )
-}
-
-.fa_validate_params <- function(p) {
-  errors <- character()
-  number <- function(x, low, high, integer = FALSE, open = FALSE) {
-    is.numeric(x) && length(x) == 1L && is.finite(x) &&
-      (if (open) x > low else x >= low) && x <= high &&
-      (!integer || x == round(x))
-  }
-  choices <- list(polarity = c("pos", "neg"),
-                  primary_rule = c("prior", "intensity"),
-                  eic_on_error = c("stop", "warn"))
-  for (nm in names(choices)) {
-    if (!(is.character(p[[nm]]) && length(p[[nm]]) == 1L &&
-          !is.na(p[[nm]]) && p[[nm]] %in% choices[[nm]])) {
-      errors <- c(errors, paste(nm, ": invalid value."))
-    }
-  }
-  ranges <- list(ppm = c(0, 100), dup_ppm = c(0, 100),
-                 rt_tol = c(0, 600), dup_rt_tol = c(0, 600),
-                 cor_threshold = c(0, 1), dup_cor = c(0, 1),
-                 iso_cor_threshold = c(0, 1), eic_threshold = c(0, 1),
-                 iso_ratio_factor = c(0, 10), heavy_max_ratio = c(0, 10))
-  for (nm in names(ranges)) {
-    if (!number(p[[nm]], ranges[[nm]][1], ranges[[nm]][2], open = TRUE))
-      errors <- c(errors, paste(nm, ": number out of bounds."))
-  }
-  if (!number(p$mz_abs_tol, 0, 0.1))
-    errors <- c(errors, "mz_abs_tol must be between 0 and 0.1 Da.")
-  integers <- list(min_common_samples = c(3, 1000000), max_isotopes = c(1, 10),
-                   eic_n = c(1, 100), max_candidate_pairs = c(1, 50000000),
-                   max_component_size = c(2, 20000))
-  for (nm in names(integers)) {
-    if (!number(p[[nm]], integers[[nm]][1], integers[[nm]][2], integer = TRUE))
-      errors <- c(errors, paste(nm, ": integer out of bounds."))
-  }
-  flags <- c("cor_use_filled", "search_heavy_m2", "require_monomer", "use_eic",
-             "merge_duplicates", "merge_isotopes", "merge_adducts")
-  for (nm in flags) {
-    if (!(is.logical(p[[nm]]) && length(p[[nm]]) == 1L && !is.na(p[[nm]])))
-      errors <- c(errors, paste(nm, "must be TRUE or FALSE."))
-  }
-  if (!(is.numeric(p$charges) && length(p$charges) > 0L &&
-        !anyNA(p$charges) && all(p$charges %in% c(1, 2)) && !anyDuplicated(p$charges)))
-    errors <- c(errors, "charges must contain 1 and/or 2, without repetition.")
-  errors
-}
-
-.fa_resolve_params <- function(params) {
-  defaults <- .fa_default_params()
-  if (is.null(params) || (is.list(params) && length(params) == 0L)) return(defaults)
-  if (!is.list(params) || is.null(names(params)) || anyNA(names(params)) ||
-      any(!nzchar(names(params))) || anyDuplicated(names(params)))
-    stop("params must be a named list without duplicates.", call. = FALSE)
-  unknown <- setdiff(names(params), names(defaults))
-  if (length(unknown)) stop("Unknown parameter: ", paste(unknown, collapse = ", "), call. = FALSE)
-  if (any(vapply(params, is.null, logical(1))))
-    stop("A parameter cannot be NULL.", call. = FALSE)
-  p <- utils::modifyList(defaults, params)
-  errors <- .fa_validate_params(p)
-  if (length(errors)) stop(paste(errors, collapse = "\n"), call. = FALSE)
-  p
-}
-
-# =============================================================================
-# 2. Public functions: XCMS or plain matrices
-# =============================================================================
-find_adducts <- function(xdata_filled, data_folder, param_folder,
-                         blank_names = character(), qc_names = character(),
-                         adduct_table = NULL, params = NULL, use_shiny = TRUE,
-                         output_subdir = "1_Pre-processing") {
-  .fa_require(c("xcms", "igraph", "jsonlite", if (isTRUE(use_shiny)) "shiny"))
-  if (!is.logical(use_shiny) || length(use_shiny) != 1L || is.na(use_shiny))
-    stop("use_shiny must be TRUE or FALSE.", call. = FALSE)
-  p <- .fa_resolve_params(params)
-  if (use_shiny) {
-    p <- .fa_param_app(p)
-    if (is.null(p)) return(invisible(NULL))
-  }
+# Cluster admissible pairs. Complete linkage requires every pair in a group to pass.
+cluster_feature_pairs <- function(pairs, n_features, min_correlation) {
+  groups <- rep(NA_integer_, n_features)
+  if (!nrow(pairs)) return(groups)
   
-  defs <- as.data.frame(xcms::featureDefinitions(xdata_filled))
-  raw <- xcms::featureValues(xdata_filled, value = "into", method = "medret", filled = TRUE)
-  detected <- xcms::featureValues(xdata_filled, value = "into", method = "medret", filled = FALSE)
-  input <- .fa_prepare_input(defs, raw, detected)
-  adducts <- .fa_prepare_adducts(adduct_table)
-  
-  # EIC only splits the monoisotopic clusters that were already obtained.
-  refine <- if (p$use_eic) function(groups) .fa_eic_refine(xdata_filled, groups, p) else NULL
-  res <- .fa_annotate(input$defs, input$raw, blank_names, qc_names, adducts, p,
-                      eic_refine = refine, detected = input$detected)
-  if (use_shiny) {
-    choice <- .fa_merge_app(res$summary, p)
-    if (is.null(choice)) return(invisible(NULL)) # closing the window = cancel the exports
-    p <- .fa_resolve_params(utils::modifyList(p, choice))
-  }
-  result <- .fa_finish(input, res, p)
-  result$params$adduct_table <- adducts[adducts$polarity == p$polarity, , drop = FALSE]
-  result$params$xcms_version <- as.character(utils::packageVersion("xcms"))
-  result$params$session_info <- capture.output(utils::sessionInfo())
-  .fa_write_results(result, data_folder, param_folder, output_subdir)
-  result
-}
-
-# Same engine, without an XCMS object or exports. Useful for tests and for
-# reusing a matrix. detected_intensities must have the same rows/columns; cells
-# filled by gap filling are NA there. It is optional if cor_use_filled = TRUE.
-# use_eic requires the XCMS interface above.
-
-find_adducts_from_matrix <- function(feature_defs, intensities,
-                                     blank_names = character(), qc_names = character(),
-                                     adduct_table = NULL, params = NULL,
-                                     detected_intensities = NULL) {
-  .fa_require("igraph")
-  p <- .fa_resolve_params(params)
-  if (p$use_eic) stop("use_eic requires find_adducts and an XCMS object.", call. = FALSE)
-  input <- .fa_prepare_input(feature_defs, intensities, detected_intensities)
-  if (!p$cor_use_filled && is.null(input$detected))
-    stop("Provide detected_intensities when cor_use_filled = FALSE.", call. = FALSE)
-  adducts <- .fa_prepare_adducts(adduct_table)
-  res <- .fa_annotate(input$defs, input$raw, blank_names, qc_names, adducts, p,
-                      detected = input$detected)
-  result <- .fa_finish(input, res, p)
-  result$params$adduct_table <- adducts[adducts$polarity == p$polarity, , drop = FALSE]
-  result
-}
-
-.fa_require <- function(packages) {
-  for (pkg in packages) if (!requireNamespace(pkg, quietly = TRUE))
-    stop("Required package: ", pkg, call. = FALSE)
-}
-
-.fa_clean <- function(x) {
-  x[!is.finite(x) | x <= 0] <- NA_real_
-  x
-}
-
-.fa_prepare_input <- function(feature_defs, intensities, detected = NULL) {
-  defs <- as.data.frame(feature_defs)
-  raw <- as.matrix(intensities)
-  if (!all(c("mzmed", "rtmed") %in% names(defs)))
-    stop("feature_defs must contain mzmed and rtmed.", call. = FALSE)
-  if (!nrow(defs) || !ncol(raw) || nrow(raw) != nrow(defs) || !is.numeric(raw))
-    stop("A non-empty numeric matrix is required, one row per feature.", call. = FALSE)
-  for (nm in c("mzmed", "rtmed")) {
-    if (!is.numeric(defs[[nm]]) || any(!is.finite(defs[[nm]])))
-      stop(nm, " must be numeric and finite.", call. = FALSE)
-  }
-  if (any(defs$mzmed <= 0) || any(defs$rtmed < 0))
-    stop("m/z must be positive; RT in seconds must be >= 0.", call. = FALSE)
-  if ("ms_level" %in% names(defs) && (anyNA(defs$ms_level) || any(defs$ms_level != 1)))
-    stop("This engine only annotates MS1 features. Split the MS levels first.", call. = FALSE)
-  
-  # R gives numeric rownames to a data.frame without explicit identifiers.
-  has_ids <- .row_names_info(defs, type = 1L) > 0L
-  ids <- if (has_ids) rownames(defs) else rownames(raw)
-  if (is.null(ids)) ids <- sprintf("FT%05d", seq_len(nrow(defs)))
-  if (anyNA(ids) || any(!nzchar(ids)) || anyDuplicated(ids))
-    stop("Invalid or duplicated feature identifiers.", call. = FALSE)
-  rownames(defs) <- ids
-  samples <- colnames(raw)
-  if (is.null(samples)) samples <- paste0("S", seq_len(ncol(raw)))
-  if (anyNA(samples) || any(!nzchar(samples)) || anyDuplicated(samples))
-    stop("Invalid or duplicated sample names.", call. = FALSE)
-  
-  align <- function(x, label) {
-    x <- as.matrix(x)
-    if (!is.numeric(x) || !identical(dim(x), dim(raw)))
-      stop(label, ": invalid dimensions or type.", call. = FALSE)
-    if (!is.null(rownames(x))) {
-      if (anyDuplicated(rownames(x)) || !setequal(rownames(x), ids))
-        stop(label, ": incompatible row identifiers.", call. = FALSE)
-      x <- x[match(ids, rownames(x)), , drop = FALSE]
-    }
-    if (!is.null(colnames(x))) {
-      if (anyDuplicated(colnames(x)) || !setequal(colnames(x), samples))
-        stop(label, ": incompatible samples.", call. = FALSE)
-      x <- x[, match(samples, colnames(x)), drop = FALSE]
-    }
-    dimnames(x) <- list(ids, samples)
-    x
-  }
-  raw <- align(raw, "intensities")
-  if (!is.null(detected)) detected <- align(detected, "detected_intensities")
-  list(defs = defs, raw = raw, detected = detected)
-}
-
-.fa_match_samples <- function(samples, names_to_match, what) {
-  selected <- rep(FALSE, length(samples))
-  if (!length(names_to_match)) return(selected)
-  if (!is.character(names_to_match) || anyNA(names_to_match) || any(!nzchar(names_to_match)))
-    stop("Invalid ", what, " names.", call. = FALSE)
-  strip <- function(x) sub("\\.(mzml|mzxml|mzdata|cdf|netcdf|raw|wiff|d)$", "",
-                           basename(x), ignore.case = TRUE)
-  for (target in unique(names_to_match)) {
-    hit <- which(samples == target)
-    if (!length(hit)) hit <- which(strip(samples) == strip(target))
-    if (length(hit) != 1L)
-      stop(what, " sample not found or ambiguous: ", target, call. = FALSE)
-    selected[hit] <- TRUE
-  }
-  selected
-}
-
-.fa_prepare_adducts <- function(tab) {
-  if (is.null(tab)) tab <- .fa_default_adducts()
-  tab <- as.data.frame(tab, stringsAsFactors = FALSE)
-  if (!"total_shift" %in% names(tab) && all(c("mass_shift", "n_shift") %in% names(tab)))
-    tab$total_shift <- tab$mass_shift * tab$n_shift
-  required <- c("adduct", "total_shift", "charge", "n_mol", "polarity", "freq")
-  if (!all(required %in% names(tab)))
-    stop("Required adduct columns: ", paste(required, collapse = ", "), call. = FALSE)
-  tab <- tab[, required, drop = FALSE]
-  if (!nrow(tab) || anyNA(tab)) stop("Adduct table is empty or contains NA.", call. = FALSE)
-  for (nm in c("total_shift", "charge", "n_mol", "freq")) {
-    if (!is.numeric(tab[[nm]]) || any(!is.finite(tab[[nm]])))
-      stop("Invalid adduct column: ", nm, call. = FALSE)
-  }
-  if (any(!nzchar(as.character(tab$adduct))) || anyDuplicated(tab$adduct) ||
-      any(!tab$polarity %in% c("pos", "neg")) || any(tab$charge == 0) ||
-      any(tab$charge != round(tab$charge)) || any(tab$n_mol < 1) ||
-      any(tab$n_mol != round(tab$n_mol)) || any(tab$freq < 0) ||
-      any((tab$polarity == "pos") != (tab$charge > 0)))
-    stop("Inconsistent adduct table: names, polarities, charges, n_mol or freq.", call. = FALSE)
-  tab
-}
-
-# =============================================================================
-# 3. Annotation engine: one step, one responsibility
-# =============================================================================
-.fa_annotate <- function(feature_defs, intensities, blank_names, qc_names, adducts, p,
-                         eic_refine = NULL, detected = NULL) {
-  n <- nrow(feature_defs)
-  ids <- rownames(feature_defs)
-  mz <- feature_defs$mzmed
-  rt <- feature_defs$rtmed
-  samples <- colnames(intensities)
-  is_blank <- .fa_match_samples(samples, blank_names, "blank")
-  is_qc <- .fa_match_samples(samples, qc_names, "QC")
-  if (any(is_blank & is_qc)) stop("A sample is declared both blank AND QC.", call. = FALSE)
-  if (all(is_blank)) stop("All samples are blanks.", call. = FALSE)
-  
-  # A. Positive intensities only. Median and ratios exclude blanks, QC included.
-  X <- .fa_clean(intensities)
-  Xs <- X[, !is_blank, drop = FALSE]
-  med <- apply(Xs, 1, stats::median, na.rm = TRUE)
-  med[!is.finite(med)] <- 0
-  Xcor <- if (p$cor_use_filled) X else .fa_clean(detected)
-  L <- log2(Xcor[, !is_blank & !is_qc, drop = FALSE])
-  if (ncol(L) < p$min_common_samples)
-    warning("Fewer correlation samples than min_common_samples: no pair will be validated.",
-            call. = FALSE)
-  
-  # B. Pairs close in RT, correlation computed on common observations.
-  pairs <- .fa_candidate_pairs(rt, max(p$rt_tol, p$dup_rt_tol), p$max_candidate_pairs)
-  correlation <- .fa_pair_cor(L, pairs$i, pairs$j, p$min_common_samples)
-  pairs$r <- correlation$r
-  pairs$n_common <- correlation$n
-  pairs$drt <- abs(rt[pairs$i] - rt[pairs$j])
-  pairs$dmz <- abs(mz[pairs$i] - mz[pairs$j])
-  
-  # C. Candidate duplicates: complete linkage, every pair meets all thresholds.
-  tolerance <- pmax(pmax(mz[pairs$i], mz[pairs$j]) * p$dup_ppm * 1e-6, p$mz_abs_tol)
-  dup_edges <- !is.na(pairs$r) & pairs$r >= p$dup_cor &
-    pairs$drt <= p$dup_rt_tol & pairs$dmz <= tolerance
-  duplicate_groups <- .fa_complete_groups(n, pairs, dup_edges, p$dup_cor, p$max_component_size)
-  duplicate_of <- rep(NA_integer_, n)
-  for (group in split(which(!is.na(duplicate_groups)), stats::na.omit(duplicate_groups))) {
-    keeper <- group[order(-med[group], group)][1]
-    duplicate_of[setdiff(group, keeper)] <- keeper
-  }
-  active <- is.na(duplicate_of)
-  
-  # D. Isotopes before adducts; an isotope feature never becomes a root again.
-  iso <- .fa_find_isotopes(mz, pairs, active, Xs, p)
-  
-  # E. Monoisotopic clusters, then optional EIC refinement, never an EIC merge.
-  mono <- active & is.na(iso$isotope_of)
-  edges <- mono[pairs$i] & mono[pairs$j] & pairs$drt <= p$rt_tol &
-    !is.na(pairs$r) & pairs$r >= p$cor_threshold
-  cluster_id <- .fa_complete_groups(n, pairs, edges, p$cor_threshold, p$max_component_size)
-  eic_status <- "not_requested"
-  if (!is.null(eic_refine)) {
-    refinement <- eic_refine(cluster_id)
-    cluster_id <- refinement$groups
-    eic_status <- refinement$status
-  }
-  
-  # F. Adduct hypotheses compatible with the same neutral mass.
-  add <- .fa_find_adducts(mz, med, cluster_id, iso$charge, adducts, p)
-  quality <- .fa_pair_quality(n, pairs, add$compound_id, iso$isotope_of)
-  iso_rows <- which(!is.na(iso$isotope_of))
-  cluster_display <- cluster_id
-  compound_display <- add$compound_id
-  cluster_display[iso_rows] <- cluster_id[iso$isotope_of[iso_rows]]
-  compound_display[iso_rows] <- add$compound_id[iso$isotope_of[iso_rows]]
-  ratio_root <- rep(NA_real_, n)
-  for (i in iso_rows) {
-    ratios <- Xs[i, ] / Xs[iso$isotope_of[i], ]
-    ratios <- ratios[is.finite(ratios)]
-    if (length(ratios)) ratio_root[i] <- stats::median(ratios)
-  }
-  n_detected <- n_filled <- rep(NA_integer_, n)
-  if (!is.null(detected)) {
-    D <- .fa_clean(detected)
-    n_detected <- rowSums(!is.na(D[, !is_blank, drop = FALSE]))
-    n_filled <- rowSums(!is.na(Xs) & is.na(D[, !is_blank, drop = FALSE]))
-  }
-  annotation <- data.frame(
-    feature_id = ids, mzmed = mz, rtmed = rt, median_intensity = med,
-    n_detected_nonblank = n_detected, n_filled_nonblank = n_filled,
-    duplicate_of = ids[duplicate_of], isotope = iso$label,
-    isotope_of = ids[iso$isotope_of], isotope_ppm_error = iso$err,
-    isotope_cor = quality$isotope_cor, isotope_n_common = quality$isotope_n_common,
-    isotope_ratio_to_root = ratio_root, charge = iso$charge,
-    cluster_id = cluster_display, compound_id = compound_display,
-    adduct = add$adduct, neutral_mass = add$neutral_mass,
-    adduct_ppm_error = add$err, adduct_mz_ppm_error = add$mz_err,
-    adduct_alternatives = add$alternatives,
-    n_compound_features = quality$n_features, compound_min_cor = quality$min_cor,
-    compound_min_common = quality$min_common, is_primary = add$is_primary,
-    primary_feature = ids[add$primary], stringsAsFactors = FALSE
-  )
-  summary <- list(
-    n_features = n, n_pairs_tested = nrow(pairs),
-    n_pairs_cor_valid = sum(!is.na(pairs$r)),
-    n_duplicates = sum(!is.na(duplicate_of)), n_isotopes = length(iso_rows),
-    n_isotopes_heavy = sum(iso$label == "M+2 (Cl/Br/S)", na.rm = TRUE),
-    n_charge2_roots = sum(iso$charge == 2 & is.na(iso$isotope_of), na.rm = TRUE),
-    n_clusters = length(unique(stats::na.omit(cluster_id))),
-    n_compounds = length(unique(stats::na.omit(add$compound_id))),
-    n_adduct_features = sum(!is.na(add$compound_id)),
-    n_ambiguous = sum(!is.na(add$compound_id) & !is.na(add$alternatives)),
-    eic_status = eic_status
-  )
-  list(annotation = annotation, summary = summary,
-       internal = list(ids = ids, duplicate_of = duplicate_of, isotope_of = iso$isotope_of,
-                       primary = add$primary, is_primary = add$is_primary,
-                       cluster_id = cluster_id, compound_id = add$compound_id),
-       samples = list(blank = samples[is_blank], qc = samples[is_qc],
-                      correlation = samples[!is_blank & !is_qc], n_correlation = ncol(L)))
-}
-
-.fa_pair_quality <- function(n, pairs, compounds, isotope_of) {
-  out <- list(n_features = rep(NA_integer_, n), min_cor = rep(NA_real_, n),
-              min_common = rep(NA_integer_, n), isotope_cor = rep(NA_real_, n),
-              isotope_n_common = rep(NA_integer_, n))
-  # Double-precision key: avoids integer overflow with more than 46340 rows.
-  key <- as.double(pairs$i) * (n + 1) + pairs$j
-  pair_index <- function(a, b) match(as.double(pmin(a, b)) * (n + 1) + pmax(a, b), key)
-  rows <- which(!is.na(compounds))
-  for (members in split(rows, compounds[rows])) {
-    if (length(members) < 2L) next
-    comb <- utils::combn(members, 2)
-    idx <- pair_index(comb[1, ], comb[2, ])
-    out$n_features[members] <- length(members)
-    out$min_cor[members] <- min(pairs$r[idx])
-    out$min_common[members] <- min(pairs$n_common[idx])
-  }
-  rows <- which(!is.na(isotope_of))
-  idx <- pair_index(rows, isotope_of[rows])
-  out$isotope_cor[rows] <- pairs$r[idx]
-  out$isotope_n_common[rows] <- pairs$n_common[idx]
-  out
-}
-
-# =============================================================================
-# 4. Core computations kept: adduct table, pairs, Pearson and isotopes
-# =============================================================================
-.fa_default_adducts <- function() {
-  data.frame(
-    adduct = c("[M+H]+", "[M+Na]+", "[M+NH4]+", "[M+K]+", "[M+H-H2O]+", "[M+ACN+H]+",
-               "[M+2Na-H]+", "[2M+H]+", "[2M+Na]+", "[M+2H]2+",
-               "[M-H]-", "[M+FA-H]-", "[M+Cl]-", "[M+CH3COO]-", "[M-H2O-H]-",
-               "[M+Na-2H]-", "[2M-H]-", "[2M+FA-H]-", "[M-2H]2-"),
-    total_shift = c(1.007276, 22.989221, 18.033823, 38.963158, -17.003289, 42.033825,
-                    44.971160, 1.007276, 22.989221, 2.014552,
-                    -1.007276, 44.998201, 34.969402, 59.013851, -19.017841,
-                    20.974669, -1.007276, 44.998201, -2.014552),
-    charge   = c(1, 1, 1, 1, 1, 1, 1, 1, 1, 2, -1, -1, -1, -1, -1, -1, -1, -1, -2),
-    n_mol    = c(1, 1, 1, 1, 1, 1, 1, 2, 2, 1, 1, 1, 1, 1, 1, 1, 2, 2, 1),
-    polarity = c(rep("pos", 10), rep("neg", 9)),
-    freq     = c(3, 2, 2, 2, 2, 1, 1, 2, 1, 1, 3, 2, 2, 2, 1, 1, 1, 1, 1),
-    stringsAsFactors = FALSE
-  )
-}
-
-.fa_candidate_pairs <- function(rt, window, max_pairs = 5000000L) {
-  n <- length(rt)
-  if (n < 2) return(data.frame(i = integer(0), j = integer(0)))
-  o <- order(rt)
-  rs <- rt[o]
-  hi <- findInterval(rs + window, rs)
-  len <- pmax(hi - seq_len(n), 0L)
-  if (sum(as.numeric(len)) > max_pairs) {
-    stop("Number of pairs > max_candidate_pairs. Check the RT values and thresholds before raising this limit.", call. = FALSE)
-  }
-  a <- rep.int(seq_len(n), len)
-  b <- a + sequence(len)
-  i <- o[a]
-  j <- o[b]
-  data.frame(i = pmin(i, j), j = pmax(i, j))
-}
-
-.fa_pair_cor <- function(L, i, j, min_n) {
-  np <- length(i)
-  r <- rep(NA_real_, np)
-  nn <- integer(np)
-  if (np == 0) return(list(r = r, n = nn))
-  chunk <- max(1L, floor(5e6 / max(1L, ncol(L))))
-  for (s in seq(1L, np, by = chunk)) {
-    idx <- s:min(np, s + chunk - 1L)
-    x <- L[i[idx], , drop = FALSE]
-    y <- L[j[idx], , drop = FALSE]
-    m <- !is.na(x) & !is.na(y)
-    k <- rowSums(m)
-    # centre each row on its common observations for numerical stability
-    x[!m] <- 0
-    y[!m] <- 0
-    mx <- rowSums(x) / pmax(k, 1)
-    my <- rowSums(y) / pmax(k, 1)
-    xc <- (x - mx) * m
-    yc <- (y - my) * m
-    vx <- rowSums(xc * xc)
-    vy <- rowSums(yc * yc)
-    rr <- rowSums(xc * yc) / sqrt(vx * vy)
-    rr[k < min_n | !is.finite(rr) | vx <= 1e-12 | vy <= 1e-12] <- NA
-    r[idx] <- pmax(-1, pmin(1, rr))
-    nn[idx] <- as.integer(k)
-  }
-  list(r = r, n = nn)
-}
-
-.fa_components <- function(n, i, j) {
-  g <- igraph::make_graph(as.vector(rbind(i, j)), n = n, directed = FALSE)
-  igraph::components(g)$membership
-}
-
-.fa_find_isotopes <- function(mz, pairs, active, Xs, p) {
-  n <- length(mz)
-  out <- list(isotope_of = rep(NA_integer_, n), label = rep(NA_character_, n),
-              err = rep(NA_real_, n), charge = rep(NA_integer_, n))
-  sel <- active[pairs$i] & active[pairs$j] & pairs$drt <= p$rt_tol &
-    !is.na(pairs$r) & pairs$r >= p$iso_cor_threshold
-  if (!any(sel)) return(out)
-  
-  i <- pairs$i[sel]
-  j <- pairs$j[sel]
-  lighter <- mz[i] <= mz[j]
-  a <- ifelse(lighter, i, j)
-  b <- ifelse(lighter, j, i)
-  dmz <- mz[b] - mz[a]
-  tol <- pmax(mz[b] * p$ppm * 1e-6, p$mz_abs_tol)
-  
-  C13 <- 1.0033548                                  # 13C - 12C
-  HEAVY <- c(Cl = 1.9970499, Br = 1.9979535, S = 1.9957959)  # 37Cl-35Cl, 81Br-79Br, 34S-32S
-  rows <- list()
-  for (z in p$charges) {
-    for (k in seq_len(p$max_isotopes)) {
-      d <- dmz - k * C13 / z
-      hit <- abs(d) <= tol
-      if (any(hit)) {
-        rows[[length(rows) + 1]] <- data.frame(a = a[hit], b = b[hit], z = z, rank = k, type = "13C",
-                                               err = d[hit] / mz[b[hit]] * 1e6)
-      }
-    }
-    if (isTRUE(p$search_heavy_m2)) {
-      dh <- matrix(vapply(HEAVY, function(h) dmz - h / z, numeric(length(dmz))), ncol = length(HEAVY))
-      best <- dh[cbind(seq_len(nrow(dh)), max.col(-abs(dh), ties.method = "first"))]
-      hit <- abs(best) <= tol
-      if (any(hit)) {
-        rows[[length(rows) + 1]] <- data.frame(a = a[hit], b = b[hit], z = z, rank = 2L, type = "heavy",
-                                               err = best[hit] / mz[b[hit]] * 1e6)
-      }
-    }
-  }
-  if (!length(rows)) return(out)
-  cand <- do.call(rbind, rows)
-  cv <- list(a = cand$a, b = cand$b, z = cand$z, rank = cand$rank,
-             heavy = cand$type == "heavy", err = cand$err)
-  
-  # Median over samples of the per-sample intensity ratio (robust to outliers)
-  ratio_fun <- function(num, den) {
-    v <- Xs[num, ] / Xs[den, ]
-    v <- v[is.finite(v)]
-    if (length(v) >= p$min_common_samples) stats::median(v) else NA_real_
-  }
-  
-  by_root <- split(seq_along(cv$a), cv$a)
-  roots <- as.integer(names(by_root))
-  roots <- roots[order(mz[roots], roots)]
-  zs <- sort(unique(as.integer(p$charges)), decreasing = TRUE)  # z = 2 tested first: 0.5 spacing supports charge 2 (not a structural proof)
-  for (root in roots) {
-    if (!is.na(out$isotope_of[root])) next            # already an isotope of a lighter root
-    idx <- by_root[[as.character(root)]]
-    idx <- idx[is.na(out$isotope_of[cv$b[idx]])]
-    if (!length(idx)) next
-    for (z in zs) {
-      chain <- .fa_iso_chain(root, z, idx, cv, mz, p, ratio_fun)
-      if (length(chain$b)) {
-        out$isotope_of[chain$b] <- root
-        out$label[chain$b] <- chain$label
-        out$err[chain$b] <- round(chain$err, 2)
-        out$charge[c(root, chain$b)] <- as.integer(z)
-        break
-      }
-    }
-  }
-  out
-}
-
-.fa_iso_chain <- function(root, z, idx, cv, mz, p, ratio_fun) {
-  # Heuristic bound on the 13C/12C ratio: p/(1-p) * N_C_max.
-  # N_C_max = mz*z/12 approximates an all-carbon ion; not a formula model.
-  lambda_max <- (0.0107 / (1 - 0.0107)) * (mz[root] * z) / 12
-  b_out <- integer(0); lab_out <- character(0); err_out <- numeric(0)
-  prev <- root
-  c13 <- idx[!cv$heavy[idx] & cv$z[idx] == z]
-  for (k in seq_len(p$max_isotopes)) {
-    ck <- c13[cv$rank[c13] == k & !(cv$b[c13] %in% b_out)]
-    if (!length(ck)) break                             # chain broken: no M+k without M+(k-1)
-    rat <- vapply(cv$b[ck], ratio_fun, numeric(1), den = prev)
-    # M+1: Poisson bound on 13C, I(M+1) / I(M) <= factor x lambda_max.
-    # M+k (k >= 2): 18O, 15N, 2H also feed M+2, so the pure 13C Poisson bound is too strict.
-    # The safe rule is a decrease along the chain, relaxed to factor x lambda_max / k
-    # for very large ions where M+k can legitimately exceed M+(k-1).
-    bound <- if (k == 1) p$iso_ratio_factor * lambda_max else max(1, p$iso_ratio_factor * lambda_max / k)
-    ok <- !is.na(rat) & rat <= bound
-    if (!any(ok)) break
-    ck <- ck[ok]
-    pick <- ck[which.min(abs(cv$err[ck]))]
-    b_out <- c(b_out, cv$b[pick]); lab_out <- c(lab_out, paste0("M+", k)); err_out <- c(err_out, cv$err[pick])
-    prev <- cv$b[pick]
-  }
-  # Heavy-element M+2 (Cl, Br, S): not constrained by the 13C chain,
-  # but a charge 2 is only accepted when the 13C spacing already supported it
-  if (isTRUE(p$search_heavy_m2) && (length(b_out) > 0 || z == 1)) {
-    ch <- idx[cv$heavy[idx] & cv$z[idx] == z & !(cv$b[idx] %in% b_out)]
-    if (length(ch)) {
-      rat <- vapply(cv$b[ch], ratio_fun, numeric(1), den = root)
-      ok <- !is.na(rat) & rat <= p$heavy_max_ratio
-      if (any(ok)) {
-        ch <- ch[ok]
-        pick <- ch[which.min(abs(cv$err[ch]))]
-        b_out <- c(b_out, cv$b[pick]); lab_out <- c(lab_out, "M+2 (Cl/Br/S)"); err_out <- c(err_out, cv$err[pick])
-      }
-    }
-  }
-  list(b = b_out, label = lab_out, err = err_out)
-}
-
-.fa_lex_greater <- function(a, b) {
-  for (k in seq_along(a)) {
-    if (a[k] > b[k] + 1e-9) return(TRUE)
-    if (a[k] < b[k] - 1e-9) return(FALSE)
-  }
-  FALSE
-}
-
-.fa_get_fun <- function(name) {
-  for (pkg in c("xcms", "MsFeatures")) {
-    if (requireNamespace(pkg, quietly = TRUE) && name %in% getNamespaceExports(pkg)) {
-      return(getExportedValue(pkg, name))
-    }
-  }
-  stop("Function '", name, "' not found in xcms or MsFeatures.", call. = FALSE)
-}
-
-# =============================================================================
-# 5. Complete linkage shared by duplicates and adduct clusters
-# =============================================================================
-.fa_complete_groups <- function(n, pairs, selected, threshold, max_size) {
-  groups <- rep(NA_integer_, n)
-  if (!any(selected)) return(groups)
-  i <- pairs$i[selected]
-  j <- pairs$j[selected]
-  r <- pairs$r[selected]
-  component <- .fa_components(n, i, j)
-  nodes_by_component <- split(seq_len(n), component)
-  edges_by_component <- split(seq_along(i), component[i])
-  next_id <- 0L
-  for (name in names(edges_by_component)) {
-    nodes <- nodes_by_component[[name]]
-    if (length(nodes) > max_size)
-      stop("Component of ", length(nodes), " features > max_component_size. ",
-           "Check the parameters before raising this safeguard.", call. = FALSE)
-    edges <- edges_by_component[[name]]
-    distance <- matrix(2, length(nodes), length(nodes))
-    a <- match(i[edges], nodes)
-    b <- match(j[edges], nodes)
-    distance[cbind(a, b)] <- distance[cbind(b, a)] <- 1 - r[edges]
+  graph <- igraph::make_graph(as.vector(rbind(pairs$a, pairs$b)), n = n_features, directed = FALSE)
+  component <- igraph::components(graph)$membership
+  group_id <- 0L
+  for (edges in split(seq_len(nrow(pairs)), component[pairs$a])) {
+    members <- sort(unique(c(pairs$a[edges], pairs$b[edges])))
+    if (length(members) > 3000L)
+      stop("Clustering component exceeds 3000 features. Reduce RT tolerance or increase correlation thresholds.", call. = FALSE)
+    a <- match(pairs$a[edges], members)
+    b <- match(pairs$b[edges], members)
+    distance <- matrix(2, length(members), length(members))  # Keep rejected pairs apart.
+    distance[cbind(a, b)] <- distance[cbind(b, a)] <- 1 - pairs$r[edges]
     diag(distance) <- 0
-    partition <- stats::cutree(stats::hclust(stats::as.dist(distance), method = "complete"),
-                               h = 1 - threshold + 1e-12)
-    for (members in split(nodes, partition)) {
-      if (length(members) < 2L) next
-      next_id <- next_id + 1L
-      groups[members] <- next_id
+    tree <- stats::hclust(stats::as.dist(distance), method = "complete")
+    for (group in split(members, stats::cutree(tree, h = 1 - min_correlation + 1e-12))) {
+      if (length(group) < 2L) next
+      group_id <- group_id + 1L
+      groups[group] <- group_id
     }
   }
   groups
 }
 
-# =============================================================================
-# 6. Mass consensus: checked on the m/z of EACH ion
-# =============================================================================
-# mz_i = (n_i * M + shift_i) / abs(z_i)
-# M_i = (mz_i * abs(z_i) - shift_i) / n_i
-# tau_mz_i = max(ppm * mz_i * 1e-6, mz_abs_tol)
-# tau_M_i = tau_mz_i * abs(z_i) / n_i
-# The final consensus lies in the intersection of [M_i - tau_M_i, M_i + tau_M_i].
-# A median mass alone does not guarantee this condition.
-.fa_find_adducts <- function(mz, med, cluster_id, charge, adducts, p) {
-  n <- length(mz)
-  out <- list(compound_id = rep(NA_integer_, n), adduct = rep(NA_character_, n),
-              neutral_mass = rep(NA_real_, n), err = rep(NA_real_, n),
-              mz_err = rep(NA_real_, n), alternatives = rep(NA_character_, n),
-              is_primary = rep(FALSE, n), primary = rep(NA_integer_, n))
-  ad <- adducts[adducts$polarity == p$polarity, , drop = FALSE]
-  if (!nrow(ad)) stop("No adduct available for the requested polarity.", call. = FALSE)
-  if (all(is.na(cluster_id))) return(out)
-  next_compound <- 0L
-  rows <- which(!is.na(cluster_id))
-  for (features in split(rows, cluster_id[rows])) {
-    # One row per hypothesis (feature, adduct).
-    fi <- rep(features, each = nrow(ad))
-    ai <- rep(seq_len(nrow(ad)), times = length(features))
-    allowed <- ifelse(is.na(charge[fi]), abs(ad$charge[ai]) == 1,
-                      abs(ad$charge[ai]) == charge[fi])
-    fi <- fi[allowed]
-    ai <- ai[allowed]
-    masses <- (mz[fi] * abs(ad$charge[ai]) - ad$total_shift[ai]) / ad$n_mol[ai]
-    valid <- is.finite(masses) & masses > 0
-    fi <- fi[valid]
-    ai <- ai[valid]
-    masses <- masses[valid]
-    tolerances <- pmax(mz[fi] * p$ppm * 1e-6, p$mz_abs_tol) *
-      abs(ad$charge[ai]) / ad$n_mol[ai]
-    used <- integer()
-    alternatives <- list()
-    first <- TRUE
-    repeat {
-      live <- which(!fi %in% used)
-      if (length(unique(fi[live])) < 2L) break
-      F <- fi[live]
-      A <- ai[live]
-      M <- masses[live]
-      T <- tolerances[live]
-      best <- NULL
-      # No outer(M, M): only one window of candidates at a time.
-      for (anchor in seq_along(M)) {
-        candidate <- which(abs(M - M[anchor]) <= T)
-        if (length(candidate) < 2L) next
-        candidate <- candidate[order(abs(M[candidate] - M[anchor]) / T[candidate],
-                                     -ad$freq[A[candidate]], F[candidate], A[candidate])]
-        # Explicit greedy selection: no repeated feature nor adduct type.
-        chosen <- integer()
-        for (k in candidate) {
-          if (!(F[k] %in% F[chosen]) && !(A[k] %in% A[chosen])) chosen <- c(chosen, k)
+#' Detect candidate duplicates, isotopes and adducts, then apply the selected merges.
+#'
+#' @param xdata_filled XCMSnExp object after gap filling
+#' @param data_folder,param_folder Output folders for data and settings
+#' @param blank_names,qc_names Sample names from metadata. Use character(0) for an empty group.
+#' @param adduct_table Optional definitions with adduct, total_shift, charge, n_mol, polarity and optional numeric freq
+#' @param params Named overrides for the default settings
+#' @param use_shiny Open the settings window
+#' @param output_subdir Subfolder for exported results
+#' @return Annotated definitions, merged intensities, annotations, summary, settings and filtered XCMS 
+
+
+find_adducts <- function(xdata_filled, data_folder, param_folder, blank_names, qc_names,  # Example input: 6 XCMS features, 1 blank and 1 QC.
+                         adduct_table = NULL, params = NULL, use_shiny = TRUE,  # Example uses the built-in table and use_shiny = FALSE.
+                         output_subdir = "1_Pre-processing") {  # Default output folder name.
+  
+  # Settings and XCMS data ----------------------------------------------------
+  
+  # Inline examples use F1 through F6, bio1 through bio6, QC and Blank.
+  # The example uses defaults and runs without the settings window.
+  
+  settings <- list(polarity = "pos", ppm = 5, mz_abs_tol = 0.001, rt_tol = 2,  # Positive mode; ppm = 5, RT window = 2 s.
+                   cor_threshold = 0.7, min_common_samples = 5L, dup_ppm = 5,  # Adduct r >= 0.7; at least 5 shared samples.
+                   dup_rt_tol = 2, dup_cor = 0.98, max_isotopes = 3L, iso_cor_threshold = 0.9,  # Duplicate r >= 0.98; up to 3 isotopes, r >= 0.9.
+                   iso_ratio_cv_max = 0.3, iso_ratio_min = 0.005, common_adduct_freq = 3,  # M+1 CV < 0.3; median >= 0.005; common freq >= 3.
+                   merge_duplicates = TRUE, merge_isotopes = TRUE, merge_adducts = TRUE)  # All 3 merge flags are TRUE.
+  
+  overrides <- names(params)                          # NULL when params = NULL.
+  unknown <- setdiff(overrides, names(settings))      # NULL in this run; e.g. "rttol" would be unknown.
+  if (length(unknown)) stop("Unknown settings: ", paste(unknown, collapse = ", "), call. = FALSE)  # Skipped; there are no unknown setting names.
+  settings[overrides] <- params[overrides]            # The 17 settings keep their defaults.
+  if (use_shiny) settings <- find_adducts_shiny(settings)  # Skipped here because use_shiny = FALSE.
+  if (is.null(settings)) return(invisible(NULL))      # Skipped; settings is a list.
+  
+  definitions <- as.data.frame(xcms::featureDefinitions(xdata_filled))  # Data frame with 6 rows; columns include mzmed and rtmed.
+  intensities <- xcms::featureValues(xdata_filled, value = "into", method = "medret", filled = TRUE)  # 6 x 8 matrix; bio1 = c(100, 40, 10, 30, 80, 60).
+  detected <- xcms::featureValues(xdata_filled, value = "into", method = "medret", filled = FALSE)  # 6 x 8 matrix; bio1 = c(NA, 40, 10, NA, 80, 60).
+  ids <- rownames(definitions)                        # c("F1", "F2", "F3", "F4", "F5", "F6")
+  mz <- definitions$mzmed                             # c(151.007276, 151.007476, 152.010631, 172.989221, 301.007276, 250)
+  rt <- definitions$rtmed                             # c(100, 100.1, 100.3, 100.2, 101.4, 104)
+  features <- seq_along(ids)                          # c(1, 2, 3, 4, 5, 6)
+  samples <- colnames(intensities)                    # c("bio1", ..., "bio6", "QC", "Blank")
+  
+  raw_extension <- "\\.(mzml|mzxml|mzdata|cdf|netcdf|raw|wiff|d)$"  # Pattern for extensions such as ".mzML".
+  sample_keys <- sub(raw_extension, "", basename(samples), ignore.case = TRUE)  # Example normalization: "/data/QC.mzML" -> "QC".
+  declared_samples <- c(as.character(blank_names), as.character(qc_names))  # c("Blank", "QC")
+  missing_samples <- declared_samples[!sub(raw_extension, "", basename(declared_samples), ignore.case = TRUE) %in% sample_keys]  # character(0)
+  if (length(missing_samples)) stop("Blank or QC samples not found: ", paste(missing_samples, collapse = ", "), call. = FALSE)  # Skipped; both declared labels matched.
+  is_blank <- sample_keys %in% sub(raw_extension, "", basename(blank_names), ignore.case = TRUE)  # c(FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, TRUE)
+  is_qc <- sample_keys %in% sub(raw_extension, "", basename(qc_names), ignore.case = TRUE)  # c(FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, TRUE, FALSE)
+  biological <- !is_blank & !is_qc                    # c(TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, FALSE, FALSE)
+  if (sum(biological) < settings$min_common_samples)  # 6 < 5 is FALSE.
+    stop("Not enough biological samples for correlation.", call. = FALSE)  # With 4 biological samples, this would stop the run.
+  
+  intensities[!is.finite(intensities) | intensities <= 0] <- NA_real_  # Bio1 stays c(100, 40, 10, 30, 80, 60).
+  median_intensity <- apply(intensities[, !is_blank, drop = FALSE], 1, stats::median, na.rm = TRUE)  # F1 to F6: c(160, 64, 16, 48, 128, 96).
+  median_intensity[is.na(median_intensity)] <- 0      # All 6 medians are defined in this run.
+  
+  # 1. Find nearby features and calculate Pearson correlations --------------
+  
+  rt_order <- order(rt)                               # c(1, 2, 4, 3, 5, 6)
+  sorted_rt <- rt[rt_order]                           # F1=100, F2=100.1, F4=100.2, F3=100.3, F5=101.4, F6=104.
+  window_end <- findInterval(sorted_rt + max(settings$rt_tol, settings$dup_rt_tol), sorted_rt)  # c(5, 5, 5, 5, 5, 6); the window is 2 s.
+  if (sum(window_end - features) > 5e6)               # sum(c(4, 3, 2, 1, 0, 0)) = 10.
+    stop("More than 5 million candidate pairs. Reduce the RT tolerance.", call. = FALSE)  # A candidate count of 5,000,001 would stop here.
+  
+  left <- rep.int(features, window_end - features)    # c(1, 1, 1, 1, 2, 2, 2, 3, 3, 4)
+  pairs <- data.frame(a = rt_order[left], b = rt_order[left + sequence(window_end - features)])  # 10 x 2 data frame; first pairs: (1,2), (1,4), (1,3), (1,5).
+  
+  detected_full <- detected[ids, samples, drop = FALSE]  # 6 x 8 matrix; bio1 = c(NA, 40, 10, NA, 80, 60).
+  detected_full[!is.finite(detected_full) | detected_full <= 0] <- NA_real_  # Bio1 has two NA values, at F1 and F4.
+  detected <- detected_full[, biological, drop = FALSE]  # 6 x 6 matrix; columns bio1 through bio6.
+  log_detected <- log2(detected)                      # 6 x 6 log2 matrix; F1 in bio2 = log2(120) = 6.91.
+  
+  pairs$r <- rep(NA_real_, nrow(pairs))               # 10 NA values, one per candidate pair.
+  for (rows in split(seq_len(nrow(pairs)), pairs$a)) {  # For F1, rows = c(1, 2, 3, 4).
+    x <- log_detected[pairs$a[rows[1L]], ]            # F1: c(NA, 6.91, 7.13, 7.32, 7.49, 7.64), rounded.
+    y <- t(log_detected[pairs$b[rows], , drop = FALSE])  # 6 x 4 matrix; columns F2, F4, F3, F5.
+    shared <- colSums(!is.na(y) & !is.na(x))          # Shared detections: c(F2=5, F4=5, F3=5, F5=5).
+    valid <- which(shared >= settings$min_common_samples)  # c(1, 2, 3, 4)
+    if (length(valid))                                # TRUE for the four F1 pairs.
+      pairs$r[rows[valid]] <- suppressWarnings(stats::cor(x, y[, valid, drop = FALSE], use = "pairwise.complete.obs"))  # pairs$r[1:4] = c(1, 1, 1, 1).
+  }
+  
+  rt_gap <- abs(rt[pairs$a] - rt[pairs$b])            # First four gaps: c(0.1, 0.2, 0.3, 1.4) s.
+  mz_gap <- abs(mz[pairs$a] - mz[pairs$b])            # First four gaps: c(0.000200, 21.981945, 1.003355, 150).
+  mz_tolerance <- sqrt(2) * pmax(mz * settings$ppm * 1e-6, settings$mz_abs_tol)  # F1: sqrt(2) * max(0.000755, 0.001) = 0.001414.
+  coelute <- !is.na(pairs$r) & rt_gap <= settings$rt_tol  # All 10 candidate pairs meet this RT and correlation check.
+  
+  # 2. Find duplicate peaks and choose the most intense representative -------
+  
+  duplicate_tolerance <- pmax(pmax(mz[pairs$a], mz[pairs$b]) * settings$dup_ppm * 1e-6, settings$mz_abs_tol)  # F1-F2: max(0.000755, 0.001) = 0.001 Da.
+  duplicate_edges <- !is.na(pairs$r) & pairs$r >= settings$dup_cor &  # F1-F2: r = 1 >= 0.98.
+    rt_gap <= settings$dup_rt_tol & mz_gap <= duplicate_tolerance  # F1-F2 passes: 0.1 s <= 2 and 0.000200 <= 0.001.
+  duplicate_groups <- cluster_feature_pairs(pairs[duplicate_edges, ], length(ids), settings$dup_cor)  # c(1, 1, NA, NA, NA, NA)
+  
+  duplicate_of <- rep(NA_integer_, length(ids))       # 6 NA integers before choosing representatives.
+  for (group in split(features, duplicate_groups)) {  # group = c(1, 2), or F1 and F2.
+    representative <- group[order(-median_intensity[group], group)[1L]]  # 1 (F1); its median 160 exceeds F2's 64.
+    duplicate_of[setdiff(group, representative)] <- representative  # c(NA, 1, NA, NA, NA, NA)
+  }
+  
+  # 3. Detect consecutive isotopes at charges 1 and 2 ------------------------
+  
+  parent <- rep(NA_integer_, length(ids))             # 6 NA integers; one parent slot per feature.
+  charge <- isotope_rank <- parent                    # 6 NA integers in each vector.
+  isotope_error <- rep(NA_real_, length(ids))         # 6 NA numeric values.
+  
+  unique_peak <- is.na(duplicate_of)                  # c(TRUE, FALSE, TRUE, TRUE, TRUE, TRUE)
+  isotope_edges <- coelute & pairs$r >= settings$iso_cor_threshold & unique_peak[pairs$a] & unique_peak[pairs$b]  # Accepted pair rows: c(2, 3, 4, 8, 9, 10).
+  isotope_pairs <- pairs[isotope_edges, ]             # 6 x 3 data frame: a, b and r.
+  lighter <- ifelse(mz[isotope_pairs$a] <= mz[isotope_pairs$b], isotope_pairs$a, isotope_pairs$b)  # c(1, 1, 1, 3, 4, 3)
+  heavier <- ifelse(lighter == isotope_pairs$a, isotope_pairs$b, isotope_pairs$a)  # c(4, 3, 5, 4, 5, 5)
+  candidates <- split(heavier, lighter)               # list("1"=c(4, 3, 5), "3"=c(4, 5), "4"=5)
+  detected_median <- apply(detected, 1L, stats::median, na.rm = TRUE)  # F1 to F6: c(160, 60, 15, 48, 120, 90).
+  
+  for (root in intersect(order(mz), lighter)) {       # Root indices: c(1, 3, 4); start with F1.
+    if (!is.na(parent[root])) next                    # F1 has no parent; F3 is later skipped as its isotope.
+    nearby <- candidates[[as.character(root)]]        # For F1: c(4, 3, 5), or F4, F3 and F5.
+    gap <- mz[nearby] - mz[root]                      # c(21.981945, 1.003355, 150)
+    best <- integer(0)                                # integer(0)
+    for (z in c(1L, 2L)) {                            # Try z = 1, then z = 2.
+      selected <- integer(0)                          # integer(0) at the start of each charge trial.
+      errors <- numeric(0)                            # numeric(0) at the start of each charge trial.
+      for (step in seq_len(settings$max_isotopes)) {  # At z = 1, M+1 is found and M+2 is tested next.
+        
+        error <- gap - step * 1.0033548 / z           # At z = 1, M+1: c(20.9785902, 2e-7, 148.9966452).
+        if (step == 2L) {                             # TRUE at the M+2 trial.
+          for (offset in c(1.9957958, 1.9970499)) {   # M+2 alternates: sulfur-34, then chlorine-37.
+            alternative <- gap - offset / z           # For sulfur-34 at z = 1: gap - 1.9957958.
+            closer <- abs(alternative) < abs(error)   # For that sulfur trial: c(FALSE, TRUE, FALSE).
+            error[closer] <- alternative[closer]      # F3's error becomes -0.9924408 at the M+2 trial.
+          }
         }
-        if (length(chosen) < 2L) next
-        if (p$require_monomer && !any(ad$n_mol[A[chosen]] == 1L)) next
-        lower <- max(M[chosen] - T[chosen])
-        upper <- min(M[chosen] + T[chosen])
-        if (lower > upper) next
-        consensus <- min(max(stats::median(M[chosen]), lower), upper)
-        predicted <- (ad$n_mol[A[chosen]] * consensus + ad$total_shift[A[chosen]]) /
-          abs(ad$charge[A[chosen]])
-        error_mz <- (mz[F[chosen]] - predicted) / mz[F[chosen]] * 1e6
-        score <- c(length(chosen), sum(ad$freq[A[chosen]]),
-                   -mean(abs(error_mz)), sum(log10(med[F[chosen]] + 1)))
-        if (first) alternatives[[length(alternatives) + 1L]] <-
-          data.frame(feature = F[chosen], label = as.character(ad$adduct[A[chosen]]))
-        if (is.null(best) || .fa_lex_greater(score, best$score))
-          best <- list(score = score, chosen = chosen, consensus = consensus, error_mz = error_mz)
+        
+        matches <- which(is.na(parent[nearby]) & !nearby %in% selected & abs(error) <= mz_tolerance[nearby])  # At z = 1, M+1: 2, the position of F3 in nearby.
+        if (!length(matches)) break                   # At z = 1, M+2 and z = 2, M+1: integer(0), so stop the trial.
+        
+        if (step == 1L) {                             # TRUE for the accepted M+1 spacing.
+          ratios <- sweep(detected[nearby[matches], , drop = FALSE], 2L, detected[root, ], "/")  # 1 x 6 matrix; F3/F1 = c(NA, 0.1, 0.1, 0.1, 0.1, 0.1).
+          ratio <- apply(ratios, 1L, stats::median, na.rm = TRUE)  # c(F3 = 0.1)
+          cv <- apply(ratios, 1L, stats::sd, na.rm = TRUE) / rowMeans(ratios, na.rm = TRUE)  # c(F3 = 0)
+          max_ratio <- 1.5 * 0.0107 / (1 - 0.0107) * (mz[root] * z / 12)  # 0.20416 for F1 at z = 1.
+          matches <- matches[which(cv < settings$iso_ratio_cv_max & ratio >= settings$iso_ratio_min & ratio <= max_ratio)]  # 2; CV and median ratio both pass.
+        } else if (step <= 3L) {                      # For an accepted spacing at M+2 or M+3.
+          matches <- matches[which(detected_median[nearby[matches]] < detected_median[root])]  # Example: a candidate median of 170 fails against F1's 160.
+        }
+        
+        if (!length(matches)) break                   # FALSE for F3 at M+1.
+        closest <- matches[which.min(abs(error[matches]))]  # 2, the position in nearby with the smallest valid error.
+        selected <- c(selected, nearby[closest])      # 3, the original feature index of F3.
+        errors <- c(errors, error[closest])           # About 2e-7 m/z.
       }
-      first <- FALSE
-      if (is.null(best)) break
-      chosen <- best$chosen
-      members <- F[chosen]
-      frequencies <- ad$freq[A[chosen]]
-      next_compound <- next_compound + 1L
-      out$compound_id[members] <- next_compound
-      out$adduct[members] <- as.character(ad$adduct[A[chosen]])
-      out$neutral_mass[members] <- best$consensus
-      out$err[members] <- (M[chosen] - best$consensus) / best$consensus * 1e6
-      out$mz_err[members] <- best$error_mz
-      ordering <- if (p$primary_rule == "intensity") order(-med[members], -frequencies, members) else
-        order(-frequencies, -med[members], members)
-      primary <- members[ordering[1]]
-      out$is_primary[primary] <- TRUE
-      out$primary[members] <- primary
-      used <- c(used, members)
-    }
-    if (length(alternatives)) {
-      alt <- unique(do.call(rbind, alternatives))
-      for (f in unique(alt$feature)) {
-        others <- setdiff(alt$label[alt$feature == f], out$adduct[f])
-        if (length(others)) out$alternatives[f] <- paste(sort(others), collapse = " | ")
+      if (length(selected) > length(best)) {          # 1 > 0 for z = 1; z = 2 finds zero ranks.
+        best <- selected                              # 3 (F3)
+        best_charge <- z                              # 1
+        best_errors <- errors                         # About 2e-7 m/z.
       }
     }
+    
+    if (!length(best)) next                           # FALSE for F1; its winning pattern contains F3.
+    parent[best] <- root                              # c(NA, NA, 1, NA, NA, NA)
+    charge[c(root, best)] <- best_charge              # c(1, NA, 1, NA, NA, NA)
+    isotope_rank[best] <- seq_along(best)             # c(NA, NA, 1, NA, NA, NA)
+    isotope_error[best] <- best_errors / mz[best] * 1e6  # F3: about 0.001316 ppm.
   }
-  out
+  
+  # 4. Find compounds in each correlated group -----------------------------
+  
+  monoisotopic <- unique_peak & is.na(parent)         # c(TRUE, FALSE, FALSE, TRUE, TRUE, TRUE)
+  adduct_edges <- coelute & pairs$r >= settings$cor_threshold & monoisotopic[pairs$a] & monoisotopic[pairs$b]  # Only pair rows 2, 4 and 9 pass.
+  clusters <- rep(NA_integer_, length(ids))           # 6 NA integers before grouping.
+  if (any(adduct_edges)) {                            # TRUE; there are 3 eligible edges.
+    edges <- as.vector(rbind(pairs$a[adduct_edges], pairs$b[adduct_edges]))  # c(1, 4, 1, 5, 4, 5), read as endpoint pairs.
+    graph <- igraph::make_graph(edges, n = length(ids), directed = FALSE)  # Undirected graph with 6 vertices and 3 edges.
+    components <- igraph::components(graph)           # Component sizes: c(3, 1, 1, 1).
+    clusters <- match(components$membership, which(components$csize > 1L))  # c(1, NA, NA, 1, 1, NA)
+  }
+  
+  if (is.null(adduct_table)) {                        # TRUE; the example supplies no adduct table.
+    adduct_table <- data.frame(                       # 19 x 5 data frame before mode filtering.
+      adduct = c("[M+H]+", "[M+Na]+", "[M+NH4]+", "[M+K]+", "[M+H-H2O]+", "[M+ACN+H]+",  # First labels: "[M+H]+", "[M+Na]+", "[M+NH4]+", ...
+                 "[M+2Na-H]+", "[2M+H]+", "[2M+Na]+", "[M+2H]2+",  # More positive labels, including dimers and charge 2.
+                 "[M-H]-", "[M+FA-H]-", "[M+Cl]-", "[M+CH3COO]-", "[M-H2O-H]-",  # Start of the negative-mode labels.
+                 "[M+Na-2H]-", "[2M-H]-", "[2M+FA-H]-", "[M-2H]2-"),  # Last negative label: "[M-2H]2-".
+      total_shift = c(1.007276, 22.989221, 18.033823, 38.963158, -17.003289, 42.033825,  # First two shifts: 1.007276 and 22.989221 Da.
+                      44.971160, 1.007276, 22.989221, 2.014552,  # [2M+H]+ uses the proton shift 1.007276 Da.
+                      -1.007276, 44.998201, 34.969402, 59.013851, -19.017841,  # [M-H]- uses a shift of -1.007276 Da.
+                      20.974669, -1.007276, 44.998201, -2.014552),  # The last shift is -2.014552 Da.
+      charge   = c(1, 1, 1, 1, 1, 1, 1, 1, 1, 2, -1, -1, -1, -1, -1, -1, -1, -1, -2),  # Signed charges; 2 for [M+2H]2+ and -2 for [M-2H]2-.
+      n_mol    = c(1, 1, 1, 1, 1, 1, 1, 2, 2, 1, 1, 1, 1, 1, 1, 1, 2, 2, 1),  # For example, n_mol = 2 for [2M+H]+.
+      polarity = c(rep("pos", 10), rep("neg", 9)),    # 10 "pos" rows, then 9 "neg" rows.
+      stringsAsFactors = FALSE                        # Labels and polarity are character columns.
+    )
+  }
+  
+  missing_columns <- setdiff(c("adduct", "total_shift", "charge", "n_mol", "polarity"), names(adduct_table))  # character(0)
+  if (length(missing_columns)) stop("Missing adduct table columns: ", paste(missing_columns, collapse = ", "), call. = FALSE)  # Skipped; all 5 required columns are present.
+  adduct_table <- adduct_table[which(adduct_table$polarity == settings$polarity), , drop = FALSE]  # 10 x 5 data frame for "pos".
+  if (!nrow(adduct_table)) stop("No adducts for the selected polarity: ", settings$polarity, call. = FALSE)  # 10 rows remain, so continue.
+  
+  default_freq <- c("[M+H]+" = 4, "[M-H]-" = 4, "[M+Na]+" = 3, "[M+NH4]+" = 3, "[M+K]+" = 2)  # Example entries: "[M+H]+" = 4, "[M+Na]+" = 3.
+  if (is.null(adduct_table[["freq"]])) adduct_table$freq <- NA_real_  # Adds a numeric freq column with 10 NA values.
+  missing_freq <- is.na(adduct_table$freq)            # 10 TRUE values for the built-in table.
+  freq <- default_freq[as.character(adduct_table$adduct[missing_freq])]  # c(4, 3, 3, 2, NA, NA, NA, NA, NA, NA)
+  adduct_table$freq[missing_freq] <- ifelse(is.na(freq), 1, freq)  # c(4, 3, 3, 2, 1, 1, 1, 1, 1, 1)
+  ion_charge <- abs(adduct_table$charge)              # c(1, 1, 1, 1, 1, 1, 1, 1, 1, 2)
+  
+  primary <- compound <- rep(NA_integer_, length(ids))  # Each vector starts with 6 NA integers.
+  monomer <- rep(FALSE, length(ids))                  # 6 FALSE values.
+  adduct <- rep(NA_character_, length(ids))           # 6 NA character values.
+  neutral_mass <- adduct_error <- rep(NA_real_, length(ids))  # Each vector starts with 6 NA numeric values.
+  compound_id <- 0L                                   # 0 before accepting the first compound.
+  
+  for (group in split(features, clusters)) {          # group = c(1, 4, 5), or F1, F4 and F5.
+    while (length(group) >= 2L) {                     # 3 >= 2 is TRUE on entry.
+      
+      hypotheses <- which(outer(charge[group], ion_charge, "==") |  # Known charges in this group: c(1, NA, NA).
+                            outer(is.na(charge[group]), ion_charge %in% c(1L, 2L), "&"), arr.ind = TRUE)  # 29 x 2 index matrix; F4 and F5 can also try charge 2.
+      feature <- group[hypotheses[, 1L]]              # First three elements: c(1, 4, 5).
+      ion <- hypotheses[, 2L]                         # First three elements: c(1, 1, 1), all [M+H]+.
+      mass_factor <- ion_charge[ion] / adduct_table$n_mol[ion]  # Example: 1 for F1 [M+H]+; 0.5 for F5 [2M+H]+.
+      masses <- (mz[feature] * ion_charge[ion] - adduct_table$total_shift[ion]) / adduct_table$n_mol[ion]  # Hypotheses 1, 5 and 24 all give 150 Da.
+      tolerance <- mz_tolerance[feature] * mass_factor  # F5 [2M+H]+: 0.002128443 * 0.5 = 0.001064221 Da.
+      freq <- adduct_table$freq[ion]                  # For hypotheses 1, 5 and 24: c(4, 3, 1).
+      is_monomer <- adduct_table$n_mol[ion] == 1L     # For hypotheses 1, 5 and 24: c(TRUE, TRUE, FALSE).
+      ppm_scale <- 1e6 / (mass_factor * mz[feature])  # F1 [M+H]+: 1e6 / 151.007276 = 6622.2.
+      
+      mass_order <- which(is.finite(masses) & masses > 0)  # 1:29; all hypothesis masses are valid here.
+      mass_order <- mass_order[order(masses[mass_order])]  # Starts c(25, 22, 26, 23, ...); 150 Da is at positions 14:16.
+      if (length(mass_order) < 2L) break              # 29 < 2 is FALSE.
+      
+      sorted_mass <- masses[mass_order]               # 29 masses, from about 64.009 to 600 Da.
+      width <- max(tolerance[mass_order])             # 0.004256886 Da.
+      first <- findInterval(sorted_mass - width, sorted_mass, left.open = TRUE) + 1L  # For i = 14: first[14] = 14.
+      last <- findInterval(sorted_mass + width, sorted_mass)  # For i = 14: last[14] = 16.
+      
+      best <- integer(0)                              # integer(0) before evaluating anchors.
+      best_error <- Inf                               # Inf before evaluating anchors.
+      best_prior <- -Inf                              # -Inf before evaluating anchors.
+      
+      for (i in seq_along(mass_order)) {              # Example iteration i = 14, the F1 [M+H]+ match.
+        anchor <- mass_order[i]                       # 1, the hypothesis at sorted mass position 14.
+        matching <- mass_order[seq.int(first[i], last[i])]  # c(1, 5, 24), the three 150 Da hypotheses.
+        error <- abs(masses[matching] - masses[anchor])  # c(0, 0, 0) Da from the 150 Da anchor.
+        close <- error <= pmax(tolerance[matching], tolerance[anchor]) &  # All three satisfy the neutral-mass tolerance.
+          abs(rt[feature[matching]] - rt[feature[anchor]]) <= settings$rt_tol  # RT gaps are c(0, 0.2, 1.4) s; close = c(TRUE, TRUE, TRUE).
+        matching <- matching[close]                   # c(1, 5, 24)
+        if (length(unique(feature[matching])) < max(2L, length(best))) next  # 3 distinct features, enough to continue.
+        matching <- matching[order(error[close] * ppm_scale[matching], -freq[matching])]  # c(1, 5, 24); equal ppm errors, then freq 4, 3, 1.
+        
+        selected <- anchor                            # 1 before adding the other matches.
+        for (hit in matching) {                       # hit takes 1, 5, then 24.
+          if (!feature[hit] %in% feature[selected] && !ion[hit] %in% ion[selected])  # Skip hit 1; hits 5 and 24 add unused features and labels.
+            selected <- c(selected, hit)              # selected grows to c(1, 5), then c(1, 5, 24).
+        }
+        
+        n <- length(selected)                         # 3 features.
+        if (n < max(2L, length(best)) || !any(is_monomer[selected]) ||  # The group contains two monomers.
+            (n == 2L && max(freq[selected]) < settings$common_adduct_freq)) next  # The extra common-adduct cutoff applies only when n = 2.
+        mean_error <- mean(abs(masses[selected] - stats::median(masses[selected])) * ppm_scale[selected])  # 0 ppm; all three hypotheses give 150 Da.
+        prior <- sum(freq[selected])                  # 4 + 3 + 1 = 8.
+        if (n > length(best) || mean_error < best_error || (mean_error == best_error && prior > best_prior)) {  # The three-feature group beats the previously found pair.
+          best <- selected                            # c(1, 5, 24)
+          best_error <- mean_error                    # 0 ppm.
+          best_prior <- prior                         # 8.
+        }
+      }
+      if (length(best) < 2L) break                    # FALSE because best contains 3 hypotheses.
+      
+      members <- feature[best]                        # c(1, 4, 5), or F1, F4 and F5.
+      compound_id <- compound_id + 1L                 # 1.
+      compound[members] <- compound_id                # c(1, NA, NA, 1, 1, NA)
+      monomer[members] <- is_monomer[best]            # c(TRUE, FALSE, FALSE, TRUE, FALSE, FALSE)
+      eligible <- best[is_monomer[best]]              # c(1, 5), the two monomer hypotheses.
+      primary_order <- order(-freq[eligible], -median_intensity[feature[eligible]])  # c(1, 2) because priorities are c(4, 3).
+      primary[members] <- feature[eligible[primary_order[1L]]]  # c(1, NA, NA, 1, 1, NA); F1 is the primary.
+      adduct[members] <- as.character(adduct_table$adduct[ion[best]])  # c("[M+H]+", NA, NA, "[M+Na]+", "[2M+H]+", NA)
+      median_mass <- stats::median(masses[best])      # 150 Da.
+      neutral_mass[members] <- median_mass            # c(150, NA, NA, 150, 150, NA)
+      adduct_error[members] <- (masses[best] - median_mass) * ppm_scale[best]  # c(0, NA, NA, 0, 0, NA) ppm.
+      group <- setdiff(group, members)                # integer(0); all three members have been assigned.
+    }
+  }
+  
+  # 5. Sum intensities under the final feature IDs ---------------------------
+  
+  target <- features                                  # c(1, 2, 3, 4, 5, 6)
+  isotopes <- which(!is.na(parent))                   # 3 (F3)
+  duplicates <- which(!is.na(duplicate_of))           # 2 (F2)
+  if (settings$merge_isotopes) target[isotopes] <- parent[isotopes]  # c(1, 2, 1, 4, 5, 6)
+  
+  if (settings$merge_adducts) {                       # TRUE with the default settings.
+    to_primary <- which(monomer[target])              # c(1, 3, 4): F1, F3 via F1, and F4.
+    target[to_primary] <- primary[target[to_primary]]  # c(1, 2, 1, 1, 5, 6)
+  }
+  if (settings$merge_duplicates) target[duplicates] <- target[duplicate_of[duplicates]]  # c(1, 1, 1, 1, 5, 6)
+  
+  moved <- which(target != features)                  # c(2, 3, 4), the rows that move to F1.
+  intensities[moved, ] <- detected_full[moved, , drop = FALSE]  # Bio1 in those rows: c(40, 10, NA), replacing c(40, 10, 30).
+  merged <- rowsum(intensities, target, na.rm = TRUE)  # 3 x 8 matrix; bio1 = c(150, 80, 60).
+  merged[merged == 0] <- NA_real_                     # All-missing sums become NA.
+  rownames(merged) <- ids[as.integer(rownames(merged))]  # c("F1", "F5", "F6")
+  
+  # Annotate all original features and export the retained XCMS selection ----
+  
+  parent_or_self <- features                          # c(1, 2, 3, 4, 5, 6)
+  parent_or_self[isotopes] <- parent[isotopes]        # c(1, 2, 1, 4, 5, 6)
+  
+  annotation <- data.frame(                           # 6 x 18 data frame of all original features.
+    feature_id = ids, mzmed = mz, rtmed = rt, median_intensity = median_intensity,  # Example F1: m/z 151.007276, RT 100, median 160.
+    duplicate_of = ids[duplicate_of], isotope = ifelse(is.na(isotope_rank), NA_character_, paste0("M+", isotope_rank)),  # F2 is a duplicate of F1; F3 has isotope = "M+1".
+    isotope_of = ids[parent], isotope_ppm_error = round(isotope_error, 2), charge = charge,  # F3: isotope_of = "F1", error = 0 after rounding, charge = 1.
+    cluster_id = clusters[parent_or_self], compound_id = compound[parent_or_self],  # F3 inherits cluster 1 and compound 1.
+    adduct = adduct, neutral_mass = neutral_mass, adduct_mz_ppm_error = adduct_error,  # F5: "[2M+H]+", 150 Da, 0 ppm.
+    is_primary = !is.na(primary) & primary == features, primary_feature = ids[primary],  # F1 is primary; F4 and F5 point to "F1".
+    merged_into = ifelse(target == features, NA_character_, ids[target]), kept = target == features  # F2, F3 and F4 merge into F1; F1, F5 and F6 are kept.
+  )
+  
+  extra_columns <- setdiff(names(annotation), c("feature_id", "mzmed", "rtmed"))  # 15 column names, from median_intensity through kept.
+  definitions[extra_columns] <- annotation[extra_columns]  # 6 metadata rows with 15 annotation columns added.
+  
+  summary <- list(n_features = length(ids), n_pairs_tested = nrow(pairs),  # n_features = 6; n_pairs_tested = 10.
+                  n_duplicates = length(duplicates), n_isotopes = length(isotopes),  # n_duplicates = 1; n_isotopes = 1.
+                  n_compounds = compound_id, n_merged_rows = nrow(merged))  # n_compounds = 1; n_merged_rows = 3.
+  
+  parameters <- c(settings, list(blank_samples = samples[is_blank], qc_samples = samples[is_qc],  # Records the settings plus blank = "Blank" and QC = "QC".
+                                 correlation_sample_names = samples[biological], summary = summary, adduct_table = adduct_table))  # 22 list entries in all, including bio1 to bio6 and the adduct table.
+  
+  out_data <- file.path(data_folder, output_subdir)   # Example: "./data/1_Pre-processing".
+  out_params <- file.path(param_folder, output_subdir)  # Example: "./params/1_Pre-processing".
+  for (folder in unique(c(out_data, out_params))) dir.create(folder, recursive = TRUE, showWarnings = FALSE)  # Create the two output folders if needed.
+  
+  utils::write.csv(data.frame(feature_id = rownames(merged), merged, check.names = FALSE),  # 3 x 9 CSV table with feature_id plus 8 samples.
+                   file.path(out_data, "merged_feature_intensities.csv"), row.names = FALSE)  # Write the merged intensity CSV.
+  utils::write.csv(annotation, file.path(out_data, "feature_annotations.csv"), row.names = FALSE)  # 6 x 18 CSV with one row per original feature.
+  jsonlite::write_json(parameters, file.path(out_params, "adduct_search_params.json"),  # Write the settings, sample lists, summary and adduct table.
+                       auto_unbox = TRUE, pretty = TRUE, digits = NA, na = "null")  # JSON null represents an NA value.
+  
+  list(feature_definitions = definitions, merged_feature_intensities = merged,  # Returned list includes the 6-row definitions and 3 x 8 matrix.
+       annotation = annotation, summary = summary, params = parameters,  # Also returns the 6 x 18 annotations, summary and parameters.
+       xdata_fusionned = xcms::filterFeatureDefinitions(xdata_filled, features = rownames(merged)))  # Retained XCMS features: c("F1", "F5", "F6").
 }
 
-# =============================================================================
-# 7. Optional EIC refinement and trace of its execution
-# =============================================================================
-.fa_eic_refine <- function(xdata, cluster_id, p) {
-  if (all(is.na(cluster_id))) return(list(groups = cluster_id, status = "no_clusters"))
-  tryCatch({
-    setter <- .fa_get_fun("featureGroups<-")
-    groups <- ifelse(is.na(cluster_id), NA_character_, sprintf("C%06d", cluster_id))
-    xdata <- setter(xdata, value = groups)
-    group_features <- .fa_get_fun("groupFeatures")
-    eic_param <- .fa_get_fun("EicSimilarityParam")
-    get_groups <- .fa_get_fun("featureGroups")
-    xdata <- group_features(xdata, param = eic_param(threshold = p$eic_threshold,
-                                                     n = p$eic_n, value = "into"))
-    refined <- as.character(get_groups(xdata))
-    if (length(refined) != length(cluster_id)) stop("Incompatible number of EIC groups.")
-    # Intersecting with the initial group forbids any merging of clusters.
-    joint <- paste(cluster_id, refined, sep = ":")
-    joint[is.na(cluster_id) | is.na(refined)] <- NA_character_
-    sizes <- table(joint)
-    labels <- names(sizes)[sizes >= 2L]
-    out <- match(joint, labels)
-    list(groups = out, status = "applied")
-  }, error = function(e) {
-    if (p$eic_on_error == "stop") stop("EIC refinement failed: ", conditionMessage(e), call. = FALSE)
-    warning("EIC refinement failed; fallback to initial clusters explicitly allowed: ",
-            conditionMessage(e), call. = FALSE)
-    list(groups = cluster_id, status = paste0("failed_fallback: ", conditionMessage(e)))
-  })
-}
+# Set the thresholds and merges for one run
 
-# =============================================================================
-# 8. Reductions: a single mapping and distinct matrices
-# =============================================================================
-.fa_target_map <- function(internal, merge_isotopes, merge_adducts, merge_duplicates) {
-  n <- length(internal$ids)
-  target_iso <- target_adduct <- seq_len(n)
-  if (merge_isotopes) {
-    rows <- which(!is.na(internal$isotope_of))
-    target_iso[rows] <- internal$isotope_of[rows]
-  }
-  if (merge_adducts) {
-    rows <- which(!is.na(internal$primary))
-    target_adduct[rows] <- internal$primary[rows]
-  }
-  target <- target_adduct[target_iso]
-  if (merge_duplicates) {
-    rows <- which(!is.na(internal$duplicate_of))
-    target[rows] <- target[internal$duplicate_of[rows]]
-  }
-  if (anyNA(target) || any(target[target] != target))
-    stop("Internal error: reduction mapping is not idempotent.", call. = FALSE)
-  target
-}
-
-.fa_merge <- function(intensities, internal, merge_isotopes, merge_adducts,
-                      merge_duplicates = TRUE) {
-  mat <- .fa_clean(intensities) # same NA definition as in the annotation
-  n <- nrow(mat)
-  duplicates <- if (merge_duplicates) which(!is.na(internal$duplicate_of)) else integer()
-  n_filled <- 0L
-  # Coalescence: the keeper retains its value; only its NA are replaced.
-  # The maximum can bias the signal upwards. The representative matrix
-  # below never performs this substitution.
-  for (keeper in unique(internal$duplicate_of[duplicates])) {
-    members <- duplicates[internal$duplicate_of[duplicates] == keeper]
-    fill <- suppressWarnings(apply(mat[members, , drop = FALSE], 2, max, na.rm = TRUE))
-    fill[!is.finite(fill)] <- NA_real_
-    missing <- is.na(mat[keeper, ])
-    n_filled <- n_filled + sum(missing & !is.na(fill))
-    mat[keeper, missing] <- fill[missing]
-  }
-  target <- .fa_target_map(internal, merge_isotopes, merge_adducts, merge_duplicates)
-  contribute <- setdiff(seq_len(n), duplicates)
-  values <- mat[contribute, , drop = FALSE]
-  observed <- !is.na(values)
-  values[!observed] <- 0
-  summed <- rowsum(values, target[contribute], reorder = TRUE)
-  counts <- rowsum(observed * 1L, target[contribute], reorder = TRUE)
-  summed[counts == 0L] <- NA_real_
-  kept <- as.integer(rownames(summed))
-  rownames(summed) <- internal$ids[kept]
-  rownames(counts) <- internal$ids[kept]
-  list(matrix = summed, counts = counts, final_target = target,
-       kept = seq_len(n) %in% kept, n_duplicate_cells_filled = n_filled)
-}
-
-.fa_finish <- function(input, res, p) {
-  merged <- .fa_merge(input$raw, res$internal, p$merge_isotopes, p$merge_adducts,
-                      p$merge_duplicates)
-  # Always a second reduction: one fixed ion per group, no addition,
-  # no replacement by another adduct when the primary is missing.
-  representative_target <- .fa_target_map(res$internal, TRUE, TRUE, TRUE)
-  representative_rows <- sort(unique(representative_target))
-  representative <- .fa_clean(input$raw)[representative_rows, , drop = FALSE]
-  ann <- res$annotation
-  ann$merged_into <- ifelse(merged$final_target == seq_len(nrow(ann)), NA_character_,
-                            ann$feature_id[merged$final_target])
-  ann$kept <- merged$kept
-  ann$representative_feature <- ann$feature_id[representative_target]
-  ann$kept_representative <- seq_len(nrow(ann)) %in% representative_rows
-  defs <- input$defs
-  for (nm in setdiff(names(ann), c("feature_id", "mzmed", "rtmed"))) defs[[nm]] <- ann[[nm]]
-  # These three columns keep their row indices for compatibility.
-  defs$duplicate_of <- res$internal$duplicate_of
-  defs$isotope_of <- res$internal$isotope_of
-  defs$primary_feature <- res$internal$primary
-  defs$group_id <- res$internal$cluster_id
-  defs$fused <- !merged$kept
-  summary <- res$summary
-  summary$n_merged_rows <- nrow(merged$matrix)
-  summary$n_representative_rows <- nrow(representative)
-  summary$n_duplicate_cells_filled <- merged$n_duplicate_cells_filled
-  parameters <- c(p, list(
-    script_version = "2.0.0", blank_samples = res$samples$blank, qc_samples = res$samples$qc,
-    correlation_samples = res$samples$n_correlation,
-    correlation_sample_names = res$samples$correlation,
-    feature_values_method = "medret", intensity_value = "into",
-    summary = summary, r_version = R.version.string,
-    igraph_version = as.character(utils::packageVersion("igraph")),
-    run_date = format(Sys.time(), "%Y-%m-%d %H:%M:%S %Z")))
-  list(feature_definitions = defs, feature_intensities = input$raw,
-       cleaned_feature_intensities = .fa_clean(input$raw),
-       detected_feature_intensities = input$detected,
-       merged_feature_intensities = merged$matrix,
-       merged_contributor_counts = merged$counts,
-       representative_feature_intensities = representative,
-       annotation = ann, adducts_merged = p$merge_adducts,
-       isotopes_merged = p$merge_isotopes, duplicates_merged = p$merge_duplicates,
-       n_groups_detected = summary$n_compounds, n_isotopes_detected = summary$n_isotopes,
-       summary = summary, params = parameters)
-}
-
-.fa_write_results <- function(result, data_folder, param_folder, output_subdir) {
-  out_data <- file.path(data_folder, output_subdir)
-  out_param <- file.path(param_folder, output_subdir)
-  for (folder in unique(c(out_data, out_param))) {
-    if (!dir.exists(folder) && !dir.create(folder, recursive = TRUE))
-      stop("Cannot create: ", folder, call. = FALSE)
-  }
-  write_matrix <- function(x, filename) {
-    if (is.null(x)) return(invisible(NULL))
-    table <- data.frame(feature_id = rownames(x), x, row.names = NULL, check.names = FALSE)
-    utils::write.csv(table, file.path(out_data, filename), row.names = FALSE)
-  }
-  write_matrix(result$feature_intensities, "raw_feature_intensities.csv")
-  write_matrix(result$detected_feature_intensities, "detected_feature_intensities.csv")
-  write_matrix(result$merged_feature_intensities, "merged_feature_intensities.csv")
-  write_matrix(result$representative_feature_intensities, "representative_feature_intensities.csv")
-  write_matrix(result$merged_contributor_counts, "merged_contributor_counts.csv")
-  utils::write.csv(result$annotation, file.path(out_data, "feature_annotations.csv"), row.names = FALSE)
-  jsonlite::write_json(result$params, file.path(out_param, "adduct_search_params.json"),
-                       auto_unbox = TRUE, pretty = TRUE, digits = NA, na = "null")
-}
-
-# =============================================================================
-# 9. Shiny interface: input only, no scientific computation
-# =============================================================================
-.fa_param_app <- function(p) {
-  labels <- c(
-    ppm = "Mass tolerance (ppm)", mz_abs_tol = "Mass floor (Da)",
-    rt_tol = "Maximum RT difference (s)", cor_threshold = "Minimum adduct correlation",
-    min_common_samples = "Minimum number of common samples",
-    dup_ppm = "Duplicates - ppm tolerance", dup_rt_tol = "Duplicates - RT (s)",
-    dup_cor = "Duplicates - correlation", max_isotopes = "Maximum 13C rank",
-    iso_cor_threshold = "Isotopes - correlation", iso_ratio_factor = "Isotope ratio factor",
-    heavy_max_ratio = "Maximum heavy M+2 / M ratio", eic_threshold = "EIC threshold",
-    eic_n = "Number of EIC samples", max_candidate_pairs = "Candidate pairs limit",
-    max_component_size = "Maximum component size")
-  booleans <- c(cor_use_filled = "Include gap filling in correlations",
-                search_heavy_m2 = "Search M+2 of Cl / Br / S",
-                require_monomer = "Require at least one monomer ion",
-                use_eic = "Refine clusters by EIC (raw files required)")
-  inputs <- lapply(names(labels), function(nm) shiny::numericInput(nm, labels[[nm]], p[[nm]]))
-  checks <- lapply(names(booleans), function(nm) shiny::checkboxInput(nm, booleans[[nm]], p[[nm]]))
+find_adducts_shiny <- function(p) {
   ui <- shiny::fluidPage(
-    shiny::titlePanel("Candidate adduct and isotope annotation"),
-    shiny::p("A mass / RT / correlation association is a hypothesis. The report explains each threshold."),
-    shiny::fluidRow(shiny::column(6,
-                                  shiny::selectInput("polarity", "Polarity", c("pos", "neg"), p$polarity),
-                                  shiny::checkboxGroupInput("charges", "Charges tested", c("1", "2"), as.character(p$charges)),
-                                  shiny::selectInput("primary_rule", "Primary selection", c("prior", "intensity"), p$primary_rule),
-                                  shiny::selectInput("eic_on_error", "On EIC failure", c("stop", "warn"), p$eic_on_error),
-                                  checks), shiny::column(6, inputs)),
-    shiny::actionButton("submit", "Run annotation"), shiny::actionButton("cancel", "Cancel"))
-  server <- function(input, output, session) {
+    title = "Adduct, isotope and duplicate search",
+    shiny::tags$head(shiny::tags$style(shiny::HTML("
+      body { background: #f5f7fb; }
+      .fa-settings {
+        max-width: 1280px;
+        margin: 0 auto;
+        padding: 32px 14px 40px;
+        color: #182333;
+      }
+      .fa-header {
+        margin-bottom: 24px;
+        padding: 5px 0 5px 17px;
+        border-left: 4px solid #2c7be5;
+      }
+      .fa-header h1 { margin: 0 0 7px; font-size: 30px; font-weight: 700; }
+      .fa-hint { color: #46556a; line-height: 1.5; margin: 0 0 14px; }
+      .fa-header .fa-hint { margin-bottom: 0; }
+      .fa-layout { display: grid; grid-template-columns: 276px minmax(0, 1fr); gap: 20px; }
+      .fa-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+      .fa-card, .fa-run, .fa-advanced {
+        background: #fff;
+        border: 1px solid #dfe6ef;
+        border-radius: 9px;
+        padding: 17px;
+      }
+      .fa-run { align-self: start; }
+      .fa-run h2, .fa-step-title h2 {
+        font-size: 17px;
+        line-height: 1.25;
+        font-weight: 700;
+        margin: 0;
+      }
+      .fa-run h2 { margin-bottom: 16px; }
+      .fa-run h3, .fa-advanced h3 {
+        font-size: 14px;
+        font-weight: 700;
+        margin: 0 0 11px;
+      }
+      .fa-run hr { margin: 16px 0; border-color: #e6ecf4; }
+      .fa-step-title { display: flex; align-items: center; gap: 9px; margin-bottom: 8px; }
+      .fa-step-number {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 25px;
+        height: 25px;
+        border-radius: 6px;
+        background: #e8f2ff;
+        color: #174e94;
+        font-weight: 700;
+      }
+      .fa-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 12px; }
+      .fa-settings .shiny-input-container { max-width: 100%; }
+      .fa-settings .control-label { color: #263547; font-weight: 600; }
+      .fa-settings .form-control { border-color: #cdd8e5; }
+      .fa-settings summary:focus-visible, .fa-settings .btn:focus-visible {
+        outline: 2px solid #2169bf;
+        outline-offset: 3px;
+      }
+      .fa-settings .checkbox label { line-height: 1.45; }
+      .fa-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 17px; }
+      .fa-actions .btn { flex: 1 1 auto; }
+      .fa-actions .btn-primary { background: #2568bf; border-color: #2568bf; }
+      .fa-actions .btn-primary:hover { background: #1d549b; border-color: #1d549b; }
+      .fa-advanced { margin-top: 16px; padding: 14px 17px; }
+      .fa-advanced summary {
+        display: list-item;
+        cursor: pointer;
+        color: #25364e;
+        font-weight: 700;
+      }
+      .fa-advanced summary::marker { color: #2568bf; }
+      @media (max-width: 1000px) {
+        .fa-layout { grid-template-columns: 240px minmax(0, 1fr); gap: 14px; }
+        .fa-cards { grid-template-columns: 1fr; }
+      }
+      @media (max-width: 680px) {
+        .fa-settings { padding: 20px 4px 26px; }
+        .fa-header h1 { font-size: 24px; }
+        .fa-layout { grid-template-columns: 1fr; }
+      }
+      @media (max-width: 360px) {
+        .fa-fields { grid-template-columns: 1fr; }
+      }
+    "))),
+    shiny::div(
+      class = "fa-settings",
+      shiny::tags$header(
+        class = "fa-header",
+        shiny::h1("Adduct, isotope and duplicate search"),
+        shiny::p(class = "fa-hint", "Set the matching thresholds and choose which features to merge.")
+      ),
+      shiny::div(
+        class = "fa-layout",
+        shiny::tags$aside(
+          class = "fa-run",
+          shiny::h2("Run settings"),
+          shiny::radioButtons("polarity", "Ionization mode",
+                              c("Positive" = "pos", "Negative" = "neg"), p$polarity,
+                              inline = TRUE),
+          shiny::hr(),
+          shiny::h3("Feature reduction"),
+          shiny::checkboxInput("merge_duplicates", "Sum duplicate peak intensities", p$merge_duplicates),
+          shiny::checkboxInput("merge_isotopes", "Sum isotopes into the monoisotopic feature",
+                               p$merge_isotopes),
+          shiny::checkboxInput("merge_adducts", "Sum adducts into the primary ion", p$merge_adducts),
+          shiny::div(
+            class = "fa-actions",
+            shiny::actionButton("submit", "Run and export", class = "btn-primary"),
+            shiny::actionButton("cancel", "Cancel")
+          )
+        ),
+        shiny::div(
+          shiny::div(
+            class = "fa-cards",
+            shiny::tags$section(
+              class = "fa-card",
+              shiny::div(
+                class = "fa-step-title",
+                shiny::span(class = "fa-step-number", "1"),
+                shiny::h2("Prescreening")
+              ),
+              shiny::p(class = "fa-hint", "Compare log2 intensities of detected peaks with nearby retention times. Blanks and QC samples are excluded."),
+              shiny::div(
+                class = "fa-fields",
+                shiny::numericInput("rt_tol", "Isotope and adduct RT (s)",
+                                    value = p$rt_tol, step = 0.1, width = "100%"),
+                shiny::numericInput("min_common_samples", "Minimum shared samples",
+                                    value = p$min_common_samples, min = 2, step = 1, width = "100%")
+              )
+            ),
+            shiny::tags$section(
+              class = "fa-card",
+              shiny::div(
+                class = "fa-step-title",
+                shiny::span(class = "fa-step-number", "2"),
+                shiny::h2("Duplicates")
+              ),
+              shiny::p(class = "fa-hint", "Match peaks with close m/z and RT. The peak with the highest median intensity represents the group."),
+              shiny::div(
+                class = "fa-fields",
+                shiny::numericInput("dup_ppm", "Mass tolerance (ppm)",
+                                    value = p$dup_ppm, step = 0.1, width = "100%"),
+                shiny::numericInput("dup_rt_tol", "Maximum RT difference (s)",
+                                    value = p$dup_rt_tol, step = 0.1, width = "100%"),
+                shiny::numericInput("dup_cor", "Minimum correlation",
+                                    value = p$dup_cor, step = 0.01, width = "100%")
+              )
+            ),
+            shiny::tags$section(
+              class = "fa-card",
+              shiny::div(
+                class = "fa-step-title",
+                shiny::span(class = "fa-step-number", "3"),
+                shiny::h2("Isotopes")
+              ),
+              shiny::p(class = "fa-hint", "Compare consecutive isotope patterns at charges 1 and 2."),
+              shiny::div(
+                class = "fa-fields",
+                shiny::numericInput("iso_cor_threshold", "Minimum correlation",
+                                    value = p$iso_cor_threshold, step = 0.01, width = "100%"),
+                shiny::numericInput("max_isotopes", "Maximum isotope rank",
+                                    value = p$max_isotopes, step = 1, width = "100%"),
+                shiny::numericInput("iso_ratio_cv_max", "Maximum M+1/M0 ratio CV",
+                                    value = p$iso_ratio_cv_max, min = 0, step = 0.01, width = "100%"),
+                shiny::numericInput("iso_ratio_min", "Minimum median M+1/M0 ratio",
+                                    value = p$iso_ratio_min, min = 0, step = 0.001, width = "100%")
+              )
+            ),
+            shiny::tags$section(
+              class = "fa-card",
+              shiny::div(
+                class = "fa-step-title",
+                shiny::span(class = "fa-step-number", "4"),
+                shiny::h2("Adducts")
+              ),
+              shiny::p(class = "fa-hint", "Rank neutral-mass matches by feature count, mean ppm error and adduct priority."),
+              shiny::div(
+                class = "fa-fields",
+                shiny::numericInput("cor_threshold", "Minimum correlation",
+                                    value = p$cor_threshold, step = 0.01, width = "100%"),
+                shiny::numericInput("common_adduct_freq", "Minimum adduct priority for two-feature groups",
+                                    value = p$common_adduct_freq, min = 0, step = 0.1, width = "100%")
+              )
+            )
+          ),
+          shiny::tags$details(
+            class = "fa-advanced",
+            shiny::tags$summary("Advanced settings"),
+            shiny::div(
+              class = "fa-fields",
+              shiny::numericInput("ppm", "Mass tolerance (ppm)", value = p$ppm, step = 0.1, width = "100%"),
+              shiny::numericInput("mz_abs_tol", "Minimum m/z tolerance (Da)",
+                                  value = p$mz_abs_tol, step = 0.0001, width = "100%")
+            )
+          )
+        )
+      )
+    )
+  )
+  
+  shiny::runApp(shiny::shinyApp(ui = ui, server = function(input, output, session) {
     done <- FALSE
-    session$onSessionEnded(function() if (!done) shiny::stopApp(NULL))
-    shiny::observeEvent(input$cancel, { done <<- TRUE; shiny::stopApp(NULL) })
+    session$onSessionEnded(function() {
+      if (!done) shiny::stopApp(NULL)
+    })
+    
+    shiny::observeEvent(input$cancel, {
+      done <<- TRUE
+      shiny::stopApp(NULL)
+    })
+    
     shiny::observeEvent(input$submit, {
       values <- p
-      for (nm in c(names(labels), names(booleans), "polarity", "primary_rule", "eic_on_error"))
-        values[[nm]] <- input[[nm]]
-      values$charges <- as.integer(input$charges)
-      errors <- .fa_validate_params(values)
-      if (length(errors)) { shiny::showNotification(paste(errors, collapse = "\n"), type = "error"); return() }
+      for (name in names(values)) {
+        values[name] <- list(input[[name]])
+      }
+      numeric_fields <- names(p)[vapply(p, is.numeric, logical(1))]
+      numbers <- unlist(values[numeric_fields])
+      if (length(numbers) != length(numeric_fields) || any(!is.finite(numbers) | numbers < 0) ||
+          values$min_common_samples < 2 || values$max_isotopes < 1 ||
+          any(numbers[c("cor_threshold", "dup_cor", "iso_cor_threshold")] > 1)) {
+        shiny::showNotification("Check the matching thresholds and sample counts.", type = "error")
+        return()
+      }
+      
       done <<- TRUE
       shiny::stopApp(values)
     })
-  }
-  shiny::runApp(shiny::shinyApp(ui, server), launch.browser = TRUE)
+  }), launch.browser = TRUE)
 }
 
-.fa_merge_app <- function(summary, p) {
-  flags <- c(merge_duplicates = "Coalesce candidate duplicates",
-             merge_isotopes = "Sum isotopes into their root",
-             merge_adducts = "Sum adducts into their primary")
-  ui <- shiny::fluidPage(
-    shiny::titlePanel("Choose the reductions"),
-    shiny::p(sprintf("%d features; %d candidate duplicates; %d isotopes; %d candidate adduct groups.",
-                     summary$n_features, summary$n_duplicates, summary$n_isotopes, summary$n_compounds)),
-    shiny::p("Summing changes intensities, missing values and potentially CVs."),
-    shiny::p("The representative table will also be exported: one fixed ion per group, no sum or substitution."),
-    lapply(names(flags), function(nm) shiny::checkboxInput(nm, flags[[nm]], p[[nm]])),
-    shiny::actionButton("submit", "Export"), shiny::actionButton("cancel", "Cancel"))
-  server <- function(input, output, session) {
-    done <- FALSE
-    session$onSessionEnded(function() if (!done) shiny::stopApp(NULL))
-    shiny::observeEvent(input$cancel, { done <<- TRUE; shiny::stopApp(NULL) })
-    shiny::observeEvent(input$submit, {
-      done <<- TRUE
-      values <- lapply(names(flags), function(nm) isTRUE(input[[nm]]))
-      names(values) <- names(flags)
-      shiny::stopApp(values)
-    })
-  }
-  shiny::runApp(shiny::shinyApp(ui, server), launch.browser = TRUE)
-}
+
 
 ########################################################################################################################
 ########################################################################################################################
@@ -3308,17 +2937,20 @@ find_adducts_from_matrix <- function(feature_defs, intensities,
 #' @param xdata_filled XCMSnExp object with grouped/aligned and filled features (output of the correspondence step)
 #' @param param_folder Folder path to save parameters
 #' @param data_folder Folder path to save the exported spectra files
-#' @return List with:
-#'         - `feature_ms2`: Spectra object containing the extracted MS2 spectra (one representative spectrum
-#'                          per feature, selected on the largest total ion current), or NULL if the step was
-#'                          skipped/canceled by the user
-#'         - `export_parameters`: Parameters used for the extraction/export, or NULL if skipped/canceled
+#' @param gnps_feature_metadata Metadata for features retained after fusion, indexed by XCMS feature ID
+#' @param gnps_intensity_matrix Intensities for retained features, indexed by XCMS feature ID
+#' @return NULL if no spectra were exported, otherwise a list with:
+#'         - `ms2_consensus`: Consensus Spectra object with one spectrum per feature
+#'         - `export_parameters`: Parameters used for the extraction and export
+#'         - `feature_scanIndex_matching`: Mapping between features and scan indices
+#'         - `gnps_feature_table`: Exported GNPS2 feature table, if available
 #'
 #' @details This function assumes the following packages are already attached in the session :
 #'          shiny, Spectra, MsBackendMgf, MsBackendMsp, xcms, future, future.apply, future.callr,
 #'          doFuture, parallelly, tictoc, dplyr, jsonlite.
 
-export_MS2_spectra <- function(xdata_filled, param_folder, data_folder) {
+export_MS2_spectra <- function(xdata_filled, param_folder, data_folder,
+                               gnps_feature_metadata = NULL, gnps_intensity_matrix = NULL) {
   
   # Internal function for the Shiny interface
   
@@ -3476,7 +3108,8 @@ export_MS2_spectra <- function(xdata_filled, param_folder, data_folder) {
   
   # MS2 spectra extraction (parallelized across features)
   
-  all_feat <- seq_len(nrow(featureDefinitions(xdata_filled)))
+  feature_definitions <- featureDefinitions(xdata_filled)
+  all_feat <- seq_len(nrow(feature_definitions))
   chunks   <- split(all_feat, cut(seq_along(all_feat), breaks = nbrOfWorkers(), labels = FALSE))
   
   cat("Total features :", length(all_feat), "| Chunks :", length(chunks),
@@ -3506,6 +3139,20 @@ export_MS2_spectra <- function(xdata_filled, param_folder, data_folder) {
   
   if (length(feature_ms2) == 0) {
     message("No MS2 spectra found for the selected features. Nothing exported.")
+    return(NULL)
+  }
+  
+  # Exclude inconsistent precursors before they contribute fragments to a consensus.
+  feature_mz <- feature_definitions$mzmed[
+    match(feature_ms2$feature_id, rownames(feature_definitions))
+  ]
+  compatible <- gnps2_precursor_matches(feature_ms2$precursorMz, feature_mz)
+  if (any(!compatible)) {
+    message("MS2 candidates excluded due to incompatible precursor m/z: ", sum(!compatible))
+    feature_ms2 <- feature_ms2[compatible]
+  }
+  if (!length(feature_ms2)) {
+    message("No MS2 spectra have a compatible precursor m/z. Nothing exported.")
     return(NULL)
   }
   
@@ -3550,6 +3197,10 @@ export_MS2_spectra <- function(xdata_filled, param_folder, data_folder) {
   # Filtering the Spectra object
   
   ms2_consensus <- ms2_consensus[keep]
+  if (!length(ms2_consensus)) {
+    message("No consensus spectra have at least three fragments. Nothing exported.")
+    return(NULL)
+  }
   
   # Formatting 
   
@@ -3574,6 +3225,13 @@ export_MS2_spectra <- function(xdata_filled, param_folder, data_folder) {
     dataOrigin = ms2_consensus@backend@spectraData$dataOrigin # source file name
   )
   
+  
+  gnps_feature_table <- NULL
+  if (!is.null(gnps_feature_metadata) && !is.null(gnps_intensity_matrix)) {
+    gnps_feature_table <- export_GNPS2_inputs(
+      ms2_consensus, gnps_feature_metadata, gnps_intensity_matrix, data_folder
+    )
+  }
   
   # Export to MGF, MSP and matching table
   
@@ -3600,18 +3258,6 @@ export_MS2_spectra <- function(xdata_filled, param_folder, data_folder) {
   )
   message("MSP file exported : ", file.path(export_dir, "output_MS2_spectra.msp"), "\n")
   
-  # For GNPS 2 export
-  
-  export_GNPS2_dir <- file.path(data_folder, "1_Pre-processing", "GNPS2_export")
-  dir.create(export_GNPS2_dir, recursive = TRUE, showWarnings = FALSE)
-  
-  export(
-    ms2_consensus,
-    backend = MsBackendMgf::MsBackendMgf(),
-    file    = file.path(export_GNPS2_dir, "output_MS2_spectra.mgf")
-  )
-  message("MGF file exported : ", file.path(export_GNPS2_dir, "output_MS2_spectra.mgf"), "\n")
-  
   # Save parameters
   
   param_dir <- file.path(param_folder, "1_Pre-processing", "MS2_export")
@@ -3631,17 +3277,21 @@ export_MS2_spectra <- function(xdata_filled, param_folder, data_folder) {
       mainPanel(
         h4("Your MS2 spectra file(s) have been exported :"),
         br(),
-        p("You can then submit these files to one of the following annotation tools to obtain putative metabolite
-          identifications. The required files will be stored here : ~/data_folder/1_Pre-processing/GNPS2_export/...
-          Click on one of the links below to open it directly in your browser :"),
-        br(),
-        tags$a(
-          href   = "https://gnps2.org",
-          target = "_blank",
-          class  = "btn btn-primary",
-          style  = "margin-right:10px;",
-          "Open GNPS2"
-        ),
+        if (!is.null(gnps_feature_table)) {
+          tagList(
+            p("For GNPS2 FBMN, upload raw_intensity_matrix_GNPS2_XCMS.txt and",
+              "output_MS2_spectra_GNPS2.mgf from 1_Pre-processing/GNPS2_export."),
+            tags$a(
+              href   = "https://gnps2.org",
+              target = "_blank",
+              class  = "btn btn-primary",
+              "Open GNPS2"
+            )
+          )
+        } else {
+          p("No GNPS2 files were generated for this run.")
+        },
+        p("The MGF and MSP for tools such as SIRIUS are in 1_Pre-processing/MS2_export."),
         tags$a(
           href   = "https://v6.docs.sirius-ms.io/install/",
           target = "_blank",
@@ -3649,12 +3299,6 @@ export_MS2_spectra <- function(xdata_filled, param_folder, data_folder) {
           "Open SIRIUS (download page)"
         ),
         br(), br(),
-        div(
-          style = "background-color:#e2e3e5; border:1px solid #d6d8db; padding:10px; border-radius:5px;",
-          tags$b("Note: "),
-          "GNPS2 is a web platform where the exported .mgf/.msp file(s) can be uploaded directly for spectral library search / molecular networking. SIRIUS is a desktop application (GUI/CLI) that must be downloaded and installed ; once installed, it is the exported .mgf/.msp file(s) listed above that should be imported locally into SIRIUS for formula and structure annotation."
-        ),
-        br(),
         actionButton("close_gui", "Close", class = "btn-secondary")
       )
     )
@@ -3677,8 +3321,68 @@ export_MS2_spectra <- function(xdata_filled, param_folder, data_folder) {
   list(
     ms2_consensus       = ms2_consensus,
     export_parameters = MS2_export_list,
-    feature_scanIndex_matching = matching_table
+    feature_scanIndex_matching = matching_table,
+    gnps_feature_table = gnps_feature_table
   )
+}
+
+
+gnps2_precursor_matches <- function(precursor_mz, feature_mz) {
+  # GNPS2 rounds XCMS feature m/z to three decimals and allows a 1 Da difference.
+  is.finite(precursor_mz) & precursor_mz > 0 &
+    is.finite(feature_mz) & feature_mz > 0 &
+    abs(precursor_mz - round(feature_mz, 3)) <= 1 + 1e-9
+}
+
+export_GNPS2_inputs <- function(ms2_consensus, feature_metadata, intensity_matrix, data_folder) {
+  spectrum_ids <- ms2_consensus$FEATURE_ID
+  valid_mz <- is.finite(feature_metadata$mzmed) & round(feature_metadata$mzmed, 3) > 0
+  feature_ids <- intersect(rownames(intensity_matrix), rownames(feature_metadata)[valid_mz])
+  feature_ids <- intersect(feature_ids, spectrum_ids)
+  if (!length(feature_ids)) {
+    message("GNPS2 export skipped: no retained features have an MS/MS spectrum.")
+    return(invisible(NULL))
+  }
+  
+  metadata_columns <- c("mzmed", "mzmin", "mzmax", "rtmed", "rtmin", "rtmax")
+  feature_table <- cbind(
+    Row.names = feature_ids,
+    feature_metadata[feature_ids, metadata_columns, drop = FALSE],
+    intensity_matrix[feature_ids, , drop = FALSE]
+  )
+  spectra <- ms2_consensus[match(feature_ids, spectrum_ids)]
+  compatible <- gnps2_precursor_matches(spectra$precursorMz, feature_table$mzmed)
+  if (any(!compatible)) {
+    message("GNPS2 spectra excluded due to incompatible precursor m/z: ",
+            paste(feature_ids[!compatible], collapse = ", "))
+  }
+  if (!any(compatible)) {
+    message("GNPS2 export skipped: no spectra have a compatible precursor m/z.")
+    return(invisible(NULL))
+  }
+  
+  scan_ids <- as.integer(sub("^FT", "", feature_ids))
+  if (anyNA(scan_ids) || anyDuplicated(scan_ids)) {
+    stop("GNPS2 feature IDs must map to unique integer scan IDs.", call. = FALSE)
+  }
+  spectra <- spectra[compatible]
+  spectra$acquisitionNum <- scan_ids[compatible]
+  
+  export_dir <- file.path(data_folder, "1_Pre-processing", "GNPS2_export")
+  dir.create(export_dir, recursive = TRUE, showWarnings = FALSE)
+  table_file <- file.path(export_dir, "raw_intensity_matrix_GNPS2_XCMS.txt")
+  mgf_file <- file.path(export_dir, "output_MS2_spectra_GNPS2.mgf")
+  
+  tryCatch({
+    Spectra::export(spectra, backend = MsBackendMgf::MsBackendMgf(), file = mgf_file)
+    write.table(feature_table, table_file, sep = "\t", quote = FALSE, row.names = FALSE)
+  }, error = function(err) {
+    unlink(table_file)
+    stop(err)
+  })
+  
+  message("GNPS2 feature table and MGF exported to ", export_dir)
+  invisible(feature_table)
 }
 
 
@@ -11050,6 +10754,7 @@ run_hypothesis_analyses <- function(hypo_data, pre_scaled_matrix, Annotation_sum
     runApp(shinyApp(ui, server), launch.browser = TRUE)
     
   }
+  
   VIP_score_threshold <- get_VIP_score_threshold()
   
   PLSDA_res <- run_plsda_analysis(stats_matrix_pls, hypo_name, paths, chosen_color,
@@ -11937,7 +11642,6 @@ run_heatmap_analysis <- function(stats_matrix, metadata_hypo, hypo_name, paths, 
 
 #' Scale a PLS/OPLS training set and apply its parameters to the test set.
 #' Uses the same definitions as perform_data_scaling(), including MAD constant = 1.
-#' 
 scale_plsda_split <- function(X_train, scaling_method, X_test = NULL) {
   X_train <- as.matrix(X_train)
   keep <- setdiff(seq_len(ncol(X_train)), caret::nearZeroVar(X_train))
@@ -11968,7 +11672,6 @@ scale_plsda_split <- function(X_train, scaling_method, X_test = NULL) {
 
 #' Repeated stratified train/test validation and VIP selection frequency.
 #' Component selection and feature filtering use only the training samples.
-
 validate_plsda <- function(X, Y, scaling_method, VIP_score_threshold,
                            opls = FALSE, n_resamples = 100L, train_fraction = 0.8,
                            seed = 31L) {

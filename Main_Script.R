@@ -352,12 +352,14 @@ if(!isTRUE(preprocessing_method_choice_res$is_EB)){
   
   # Results
   
-  if (!is.null(find_adducts_result)) {
-    feature_metadata_Wadduct <- find_adducts_result$feature_definitions
-    raw_intensity_matrix <- as.data.frame(find_adducts_result$merged_feature_intensities)
+  if (is.null(find_adducts_result)) {
+    stop("Adduct and isotope processing was cancelled.", call. = FALSE)
   }
   
-  # CHECKPOINT — AFTER GAP FILLING
+  feature_metadata_Wadduct <- find_adducts_result$feature_definitions
+  raw_intensity_matrix <- as.data.frame(find_adducts_result$merged_feature_intensities)
+  
+  # CHECKPOINT — AFTER ADDUCT AND ISOTOPE RESEARCH
   ##
   ###
   
@@ -367,42 +369,31 @@ if(!isTRUE(preprocessing_method_choice_res$is_EB)){
   ##########################################################################################################
   ####################################### MS2 spectra exportation (.MSP, .MGF)  ############################
   
-  # Function
+  retained_ids <- rownames(raw_intensity_matrix)
+  xdata_fusionned <- find_adducts_result$xdata_fusionned
+  # Restore the same feature selection when resuming from an older checkpoint.
+  if (is.null(xdata_fusionned)) {
+    xdata_fusionned <- xcms::filterFeatureDefinitions(xdata_filled, features = retained_ids)
+  }
   
-  export_MS2_spectra_res <- export_MS2_spectra(xdata_filled = xdata_filled,
-                                               param_folder = param_folder,
-                                               data_folder = data_folder) 
+  feature_metadata <- feature_metadata_Wadduct[retained_ids, , drop = FALSE] %>%
+    mutate(feat_code = paste0("M", round(mzmed, 4), "T", round(rtmed, 2)))
   
+  export_MS2_spectra_res <- export_MS2_spectra(
+    xdata_filled = xdata_fusionned,
+    param_folder = param_folder,
+    data_folder = data_folder,
+    gnps_feature_metadata = feature_metadata,
+    gnps_intensity_matrix = raw_intensity_matrix
+  )
   
   if (!is.null(export_MS2_spectra_res)) {
     ms2_consensus <- export_MS2_spectra_res$ms2_consensus
-    
+    raw_intensity_matrix_GNPS2 <- export_MS2_spectra_res$gnps_feature_table
   }
-  
   
   ##########################################################################################################
   ################################ Intensity Matrix and Feature_metadata Preparation #######################
-  
-  # Creating columns : feature_idx and feature code names
-  
-  feature_metadata <- feature_metadata_Wadduct %>% filter(fused == FALSE) %>% 
-    mutate(feat_code = paste0("M",round(mzmed, 4),"T",round(rtmed, 2)))
-  
-  
-  if(!is.null(export_MS2_spectra_res)){
-    
-    # GNPS raw matrix creation
-    
-    feature_metadata_GNPS2 <- feature_metadata[intersect(rownames(feature_metadata), ms2_consensus@backend@spectraData$FEATURE_ID),
-                                               c("mzmed", "mzmin", "mzmax", "rtmed", "rtmin", "rtmax")] # Restrict the feature metadata to features with MS2 spectra
-    
-    
-    raw_intensity_matrix_GNPS2 <- raw_intensity_matrix[intersect(rownames(raw_intensity_matrix), ms2_consensus@backend@spectraData$FEATURE_ID), ] # Restrict the feature abundance matrix to features with MS2 spectra
-    
-    raw_intensity_matrix_GNPS2 <- cbind(Row.names = rownames(raw_intensity_matrix_GNPS2), # Combine with the feature value table
-                                        feature_metadata_GNPS2, raw_intensity_matrix_GNPS2)
-    
-  }
   
   # Cleaning sample names
   
@@ -418,10 +409,6 @@ if(!isTRUE(preprocessing_method_choice_res$is_EB)){
   
   write.csv(raw_intensity_matrix, file = paste0(data_folder, "/1_Pre-processing/raw_intensity_matrix_XCMS.csv"), row.names = TRUE)
   
-  if(!is.null(export_MS2_spectra_res)){
-    write.table(raw_intensity_matrix_GNPS2, file = paste0(data_folder, "/1_Pre-processing/MS2_export/raw_intensity_matrix_GNPS2_XCMS.txt"), sep = "\t",
-                quote = FALSE, row.names = FALSE)
-  }
   
   
   ##########################################################################################################
