@@ -2033,7 +2033,7 @@ perform_feature_grouping <- function(xdata_aligned, metadata_table, param_folder
     for (std in names(standards)) {
       rt <- standards[[std]]$rt
       mz <- standards[[std]]$mz
-      peaks <- chromPeaks(xdata_grouped, rt = rt, mz = mz, msLevel = 1L)
+      peaks <- chromPeaks(xdata_grouped, rt = rt, mz = mz, msLevel = 1L, type = "apex_within")
       eic <- if (NROW(peaks) > 0L) chromatogram(xdata_grouped, rt = rt, mz = mz)
       
       if (is.null(eic) || !any(hasChromPeaks(eic))) {
@@ -5193,7 +5193,7 @@ filter_by_missing_values <- function(input_data, bio_names, qc_names, metadata_t
     
     ui <- fluidPage(
       titlePanel("Missing Value Filtering : Threshold Selection"),
-      p("The 'Specific' mode is highly recommended for controlling LOESS, as it is highly dependent on the QC's reliability.",
+      p("The 'Specific' mode is highly recommended for controlling tGAM, as it is highly dependent on the QC's reliability.",
         style = "color: #3366cc; font-weight: bold;"),
       sidebarLayout(
         sidebarPanel(
@@ -6117,7 +6117,7 @@ apply_exploratory_CV_filter <- function(input_data, qc_names, metadata_table, pa
         mainPanel(
           
           tags$b("Objective :"),
-          p("This filter aims to remove compounds with a high coefficient of variation (CV), which are likely to represent technical artefacts that should not be corrected using LOESS or normalization methods.
+          p("This filter aims to remove compounds with a high coefficient of variation (CV), which are likely to represent technical artefacts that should not be corrected using tGAM or normalization methods.
              The strictness of the filter can be adjusted depending on the desired balance between data retention and noise removal. A lenient setting will retain more variables but may include noisy features that are later corrected.  
              Overall, this step helps improve dataset quality by reducing variability due to artefacts. After normalization, an additional CV-based filtering step will also be available."),
           br(),
@@ -6551,814 +6551,486 @@ apply_validation_CV_filter <- function(input_data, qc_names, metadata_table, par
 ########################################################################################################################
 
 
-#' Function to perform LOESS drift correction on batch data
+#' Correct intra-batch drift with a Student-t GAM (Vynck et al., 2026).
 #'
-#' @param input_data Dataframe or matrix : Features x Samples
-#' @param metadata_table Dataframe with sample metadata (must contain 'SampleName', 'Batch' and 'OrderInjection' columns)
-#' @param qc_names Vector of QC sample names
-#' @param param_folder Folder path to save parameters
-#' @param data_folder Folder path to save corrected data
-#' @param chart_folder Folder path to save QC plot
+#' @param input_data Numeric feature-by-sample matrix or data frame. Column names
+#'   identify the samples and must match `metadata_table$SampleName`.
+#' @param metadata_table Sample metadata. `Batch` defines the separate fits and
+#'   `OrderInjection` gives the numeric injection order within each batch.
+#' @param qc_names Names of the retained QC samples used to estimate drift.
+#' @param param_folder Root folder for the accepted settings and diagnostics JSON.
+#' @param data_folder Root folder for the accepted corrected intensities CSV.
+#' @param chart_folder Root folder for the accepted before/after QC plot PDF.
+#' @param workers Maximum parallel workers requested for feature fitting.
+#'   Defaults to 16 and is capped by available cores and feature count.
+#' @return Corrected data, drift estimates, QC statistics and fit diagnostics.
 #'
-#' @return List containing:
-#'         - adjusted_data   : Dataframe with drift-corrected intensities (Features x Samples)
-#'         - drift_matrix    : Matrix of estimated drift values per feature per sample
-#'         - parameters      : List of LOESS parameters used (span_mode, span_fixed, degree, n_span_grid, epsilon)
-#'         - rcv_before      : Median per-feature rCV across QC samples before correction
-#'         - rcv_after       : Median per-feature rCV across QC samples after correction
-#'         - skipped_batches : Character vector of batch IDs skipped due to < 3 QC samples
-#'         - n_zeroed        : Number of values forced to 0 after log back-conversion
-#'         - span_log        : Named list of chosen span per feature / batch (diagnostics)
+#' @details A thin-plate regression spline models the change in log10 intensity
+#'   with injection order. REML selects the smoothing penalty and scaled
+#'   Student-t errors reduce the influence of unusually large QC residuals.
+#'   In Shiny, `k` defaults to 5 and is capped at the usable QC count minus one
+#'   for each feature and batch. A Student-t straight line is tried if a spline
+#'   is unavailable. The fitted drift is subtracted on the log scale and the
+#'   median log intensity of the batch QCs is added before back-transformation.
 
-
-
-# -----------------------------------------------------------------------------
-# MAIN PIPELINE
-# -----------------------------------------------------------------------------
-
-apply_loess_drift_correction <- function(input_data, metadata_table, qc_names,
-                                         param_folder, data_folder, chart_folder) {
-  
-  # User decision
-  
-  run_loess <- run_loess_decision_gui(input_data, metadata_table, qc_names)
-  
-  if (is.null(run_loess) || !isTRUE(run_loess)) {
-    message("LOESS correction cancelled by user.")
-    return(list(
-      adjusted_data   = input_data,
-      drift_matrix    = matrix(0, nrow = nrow(input_data), ncol = ncol(input_data)),
-      parameters      = NULL,
-      rcv_before      = NA_real_,
-      rcv_after       = NA_real_,
-      skipped_batches = character(0),
-      n_zeroed        = 0L
-    ))
+apply_tgam_drift_correction <- function(input_data, metadata_table, qc_names,
+                                        param_folder, data_folder, chart_folder,
+                                        workers = 16L) {
+  # Prepare injection orders and QC counts for the batches in the data.
+  epsilon <- 1e-9
+  empty_counts <- c(spline = 0L, linear = 0L, uncorrected = 0L)
+  qc_valid <- intersect(colnames(input_data), qc_names)
+  cancelled <- list(
+    adjusted_data = input_data,
+    drift_matrix = matrix(0, nrow(input_data), ncol(input_data)),
+    parameters = NULL, rcv_before = NA_real_, rcv_after = NA_real_,
+    skipped_batches = character(0), skip_reason = NULL, n_zeroed = 0L,
+    fit_counts = empty_counts, fit_log = list()
+  )
+  if (!length(qc_valid)) {
+    message("No QC samples available for tGAM correction.")
+    message("tGAM correction cancelled by user.")
+    return(cancelled)
+  }
+  if (!is.numeric(workers) || length(workers) != 1L || !is.finite(workers) ||
+      workers < 1L || workers != floor(workers)) {
+    stop("workers must be a positive whole number.")
   }
   
-  # Validation loop with interactive parameters
-  
-  repeat {
-    validation <- run_loess_validation_gui(input_data, metadata_table, qc_names)
-    if (isTRUE(validation$is_accepted)) break
-  }
-  
-  final_result <- validation$loess_result
-  
-  
-  # Parameters + rCV -> JSON
-  
-  write_json(
-    list(
-      parameters                     = final_result$parameters,
-      median_rCV_before_per_feature  = final_result$rcv_before,
-      median_rCV_after_per_feature   = final_result$rcv_after,
-      skipped_batches_less_than_3_QC = final_result$skipped_batches,
-      n_values_forced_to_zero        = final_result$n_zeroed
-    ),
-    path       = file.path(param_folder, "2_Processing", "08_Intra_Batch_Drift_Correction", "LOESS_param.json"),
-    pretty     = TRUE,
-    auto_unbox = TRUE
+  data_lin <- as.matrix(input_data)
+  mode(data_lin) <- "numeric"
+  inj_all <- setNames(
+    metadata_table$OrderInjection[match(colnames(data_lin), metadata_table$SampleName)],
+    colnames(data_lin)
   )
-  
-  # Corrected data -> CSV
-  
-  write.csv(
-    final_result$data,
-    file      = file.path(data_folder, "2_Processing", "08_Intra_Batch_Drift_Correction", "output_step1_adjusted_loess.csv"),
-    row.names = TRUE
-  )
-  
-  # QC plot -> PDF
-  
-  ggsave(
-    filename = file.path(chart_folder, "2_Processing", "08_Intra_Batch_Drift_Correction", "LOESS_compar_plot_QC.pdf"),
-    plot     = validation$qc_global_plot,
-    width    = 20,
-    height   = 10,
-    bg       = "white"
-  )
-  
-  # Return
-  
-  list(
-    adjusted_data   = final_result$data,
-    drift_matrix    = final_result$drift,
-    parameters      = final_result$parameters,
-    rcv_before      = final_result$rcv_before,
-    rcv_after       = final_result$rcv_after,
-    skipped_batches = final_result$skipped_batches,
-    n_zeroed        = final_result$n_zeroed,
-    span_log        = final_result$span_log
-  )
-}
-
-# -----------------------------------------------------------------------------
-# PURE FUNCTION — QC summary plot
-# -----------------------------------------------------------------------------
-
-build_qc_plot <- function(original_data, adjusted_data, metadata, qc_names, epsilon) {
-  
-  qc_valid <- intersect(colnames(original_data), qc_names)
-  
-  inj_all  <- setNames(
-    metadata$OrderInjection[match(colnames(original_data), metadata$SampleName)],
-    colnames(original_data)
-  )
-  
-  sum_before <- colSums(original_data[, qc_valid, drop = FALSE], na.rm = TRUE)
-  sum_after  <- colSums(adjusted_data[, qc_valid, drop = FALSE], na.rm = TRUE)
-  inj_qc     <- inj_all[qc_valid]
-  
-  df_qc <- data.frame(
-    Injection = inj_qc,
-    Before    = log10(sum_before + epsilon),
-    After     = log10(sum_after  + epsilon)
-  ) %>%
-    pivot_longer(cols      = c(Before, After),
-                 names_to  = "Step",
-                 values_to = "LogSum")
-  
-  lm_before <- lm(LogSum ~ Injection, data = df_qc[df_qc$Step == "Before", ])
-  lm_after  <- lm(LogSum ~ Injection, data = df_qc[df_qc$Step == "After",  ])
-  
-  rcv_before <- mad(sum_before, constant = 1, na.rm = TRUE) /
-    median(sum_before, na.rm = TRUE) * 100
-  rcv_after  <- mad(sum_after, constant = 1, na.rm = TRUE) /
-    median(sum_after, na.rm = TRUE) * 100
-  
-  annotation <- paste0(
-    sprintf("Before: y = %.1ex + %.2f", coef(lm_before)[2], coef(lm_before)[1]),
-    sprintf("\nAfter:  y = %.1ex + %.2f", coef(lm_after)[2],  coef(lm_after)[1]),
-    sprintf("\nrCV before: %.2f %%", rcv_before),
-    sprintf("\nrCV after:  %.2f %%", rcv_after)
-  )
-  
-  ggplot(df_qc, aes(x = Injection, y = LogSum, color = Step)) +
-    geom_point(size = 3) +
-    geom_smooth(method = "lm", se = FALSE) +
-    scale_color_manual(values = c("Before" = "salmon", "After" = "green3")) +
-    annotate("text",
-             x     = max(inj_qc) * 0.75,
-             y     = max(df_qc$LogSum, na.rm = TRUE),
-             label = annotation,
-             hjust = 0, vjust = 1, size = 3.5, color = "grey30") +
-    labs(title = "QC — Sum of intensities before / after LOESS",
-         x     = "Injection order",
-         y     = "log10(Sum of intensities)",
-         color = NULL) +
-    theme_minimal() +
-    theme(plot.title = element_text(hjust = 0.5),
-          legend.position = "bottom")
-}
-
-# -----------------------------------------------------------------------------
-# PURE FUNCTION — Feature-level drift plot
-# -----------------------------------------------------------------------------
-
-build_feature_plot <- function(original_data, adjusted_data, drift_matrix,
-                               feature_idx, metadata, qc_names, epsilon) {
-  
-  qc_valid     <- intersect(colnames(original_data), qc_names)
-  inj_all      <- setNames(
-    metadata$OrderInjection[match(colnames(original_data), metadata$SampleName)],
-    colnames(original_data)
-  )
-  feature_name <- rownames(original_data)[feature_idx]
-  
-  colors <- c(
-    "Bio - before"    = "salmon",
-    "Bio - after"     = "skyblue",
-    "QC - before"     = "brown",
-    "QC - after"      = "green3",
-    "Estimated drift" = "black"
-  )
-  
-  shapes <- c(
-    "Bio - before"    = 21,
-    "Bio - after"     = 21,
-    "QC - before"     = 24,
-    "QC - after"      = 24,
-    "Estimated drift" = NA
-  )
-  
-  legend_order <- c(
-    "Bio - before",
-    "Bio - after",
-    "QC - before",
-    "QC - after",
-    "Estimated drift"
-  )
-  
-  
-  df <- data.frame(
-    Sample    = colnames(original_data),
-    Before    = as.numeric(original_data[feature_idx, ]),
-    After     = as.numeric(adjusted_data[feature_idx, ]),
-    Drift     = as.numeric(drift_matrix[feature_idx, ]),
-    Injection = inj_all[colnames(original_data)]
-  ) %>%
-    mutate(Type = ifelse(Sample %in% qc_valid, "QC", "Bio")) %>%
-    pivot_longer(cols      = c(Before, After),
-                 names_to  = "Condition",
-                 values_to = "Intensity") %>%
-    mutate(Group = paste(Type, "-", tolower(Condition)))
-  
-  
-  df_drift <- df %>%
-    distinct(Sample, Injection, Drift) %>%
-    arrange(Injection)
-  
-  # Plot
-  
-  ggplot(df, aes(x     = Injection,
-                 y     = log10(Intensity + epsilon),
-                 color = Group,
-                 shape = Group)) +
-    
-    geom_point(aes(fill = after_scale(color)), size = 3, alpha = 0.8) +
-    geom_line(data        = df_drift,
-              mapping     = aes(x = Injection, y = log10(Drift + epsilon),
-                                color = "Estimated drift"),
-              inherit.aes = FALSE,
-              linewidth   = 1) +
-    scale_color_manual(values = colors, breaks = legend_order) +
-    scale_shape_manual(values = shapes, breaks = legend_order) +
-    labs(title = paste("Feature :", feature_name),
-         x     = "Injection order",
-         y     = "log10(Intensity)",
-         color = NULL,
-         shape = NULL) +
-    theme_minimal() +
-    theme(plot.title = element_text(hjust = 0.5),
-          legend.position = "bottom") +
-    guides(
-      color = guide_legend(override.aes = list(
-        shape = unname(shapes[legend_order])
-      )),
-      shape = "none"
+  in_data <- metadata_table$SampleName %in% colnames(data_lin) & !is.na(metadata_table$Batch)
+  batch_metadata <- unique(metadata_table[in_data, c("SampleName", "Batch"), drop = FALSE])
+  batch <- factor(batch_metadata$Batch, levels = unique(as.character(batch_metadata$Batch)))
+  batch_samples <- split(batch_metadata$SampleName, batch)
+  usable_qc <- batch_metadata$SampleName %in% qc_valid & is.finite(inj_all[batch_metadata$SampleName])
+  batch_qcs <- split(batch_metadata$SampleName[usable_qc], batch[usable_qc])
+  qc_counts <- lengths(batch_qcs)
+  low_qc_batches <- names(qc_counts)[qc_counts < 3L]
+  qc_per_batch <- data.frame(
+    Batch = names(qc_counts), N_QC = unname(qc_counts),
+    Status = dplyr::case_when(
+      qc_counts < 3L ~ "ERROR — correction will be skipped for all batches",
+      qc_counts < 8L ~ "WARNING — low QC count (8 or more recommended)",
+      TRUE ~ "OK"
     )
-}
-
-# -----------------------------------------------------------------------------
-# PURE FUNCTION — LOESS correction
-# -----------------------------------------------------------------------------
-
-perform_loess_correction <- function(data,
-                                     metadata,
-                                     qc_names,
-                                     span        = NULL,   # NULL  -> LOOCV per feature /// numeric -> fixed span (GUI mode)
-                                     degree      = 1,
-                                     n_span_grid = 12L) {  # resolution of LOOCV grid
+  )
   
-  # Constants
-  
-  EPSILON     <- 1e-9
-  AUTO_SPAN   <- is.null(span)
-  n_span_grid <- min(n_span_grid, 12L)
-  
-  # Pre-computation — log transform once for all features
-  
-  data_lin        <- as.matrix(data)
-  mode(data_lin)  <- "numeric"
-  data_log        <- log10(data_lin + EPSILON)
-  
-  # Output containers
-  
-  adjusted        <- data_lin
-  drift_matrix    <- data_lin
-  skipped_batches <- character(0)
-  n_zeroed_total  <- 0L
-  span_log        <- list()
-  
-  qc_names_global <- intersect(colnames(data), qc_names)
-  
-  # rCV — median of per-feature (MAD / median) across QC samples
-  
-  compute_rcv <- function(mat) {
-    
-    qc_cols <- intersect(colnames(mat), qc_names_global)
-    if (length(qc_cols) == 0L) return(NA_real_)
-    
-    mat_qc <- mat[, qc_cols, drop = FALSE]
-    
-    med_v <- matrixStats::rowMedians(mat_qc, na.rm = TRUE)
-    mad_v <- matrixStats::rowMads(mat_qc, constant = 1, na.rm = TRUE)
-    
-    safe_med <- ifelse(med_v == 0, NA_real_, med_v)
-    median(mad_v / safe_med, na.rm = TRUE)
-  }
-  
-  # ===========================================================================
-  # Processes ONE feature within ONE batch
-  # ===========================================================================
-  
-  correct_one_feature <- function(f, data_log, samples_in_batch, inj_order,
-                                  qc_batch, span, AUTO_SPAN,
-                                  degree, n_span_grid, EPSILON) {
-    
-    # Extract pre-computed log values for this feature
-    
-    x_log <- data_log[f, samples_in_batch]
-    
-    # QC samples with non-missing intensity
-    
-    qc_ok <- qc_batch[!is.na(x_log[qc_batch])]
+  # Fit one feature on QC samples. Use a Student-t line if the spline fails.
+  # The worker receives only data and settings, so it can run in a separate R process.
+  fit_feature <- function(x_log, inj_order, qc_batch, k, epsilon) {
+    qc_ok <- qc_batch[is.finite(x_log[qc_batch])]
     if (length(qc_ok) < 3L) return(NULL)
+    qc_data <- data.frame(y = x_log[qc_ok], inj = inj_order[qc_ok])
+    n_unique <- length(unique(qc_data$inj))
+    if (n_unique < 2L) return(NULL)
     
-    n_qc     <- length(qc_ok)
-    df_loess <- data.frame(
-      y   = x_log[qc_ok],
-      inj = inj_order[qc_ok]
-    )
-    
-    # ── Span selection ──────────────────────────────────────────────
-    
-    if (!AUTO_SPAN) {
-      
-      optimal_span <- span   # user-supplied fixed span
-      
-    } else {
-      
-      # LOOCV on log-space QC intensities
-      # Grid : n_span_grid values in [(degree + 1) / n_qc, 1]
-      # From Dunn et al. 2011, Nature
-      
-      span_min  <- (degree + 1) / n_qc
-      span_grid <- seq(span_min, 1, length.out = n_span_grid)
-      loocv_mse <- numeric(length(span_grid))
-      
-      for (s_idx in seq_along(span_grid)) {
-        
-        s      <- span_grid[s_idx]
-        sq_err <- numeric(n_qc)
-        
-        for (i in seq_len(n_qc)) {
-          
-          fit_loo <- tryCatch(
-            loess(y ~ inj,
-                  data    = df_loess[-i, , drop = FALSE],
-                  span    = s,
-                  degree  = degree,
-                  family  = "gaussian",
-                  control = loess.control(surface    = "direct",
-                                          statistics = "approximate")),
-            error = function(e) NULL
-          )
-          
-          if (is.null(fit_loo)) { sq_err[i] <- NA_real_; next }
-          
-          pred_i <- tryCatch(
-            predict(fit_loo, newdata = data.frame(inj = df_loess$inj[i])),
-            error = function(e) NA_real_
-          )
-          
-          sq_err[i] <- (df_loess$y[i] - pred_i)^2
+    k_eff <- min(k, length(qc_ok) - 1L)
+    formulas <- list(linear = y ~ inj)
+    if (k_eff >= 3L && k_eff <= n_unique) {
+      s <- mgcv::s
+      formulas <- c(list(spline = y ~ s(inj, bs = "tp", k = k_eff)), formulas)
+    }
+    drift_log <- NULL
+    for (model in names(formulas)) {
+      prediction <- tryCatch({
+        fit <- mgcv::gam(formulas[[model]], data = qc_data, family = mgcv::scat(), method = "REML")
+        convergence <- fit$outer.info$conv
+        if (isTRUE(fit$converged) && (is.null(convergence) || convergence == "full convergence")) {
+          stats::predict(fit, newdata = data.frame(inj = inj_order), type = "response")
         }
-        
-        loocv_mse[s_idx] <- mean(sq_err, na.rm = TRUE)
-      }
-      
-      # Pick span with minimum LOOCV MSE ; fall back to 0.75 if all NA
-      
-      if (all(is.na(loocv_mse))) {
-        optimal_span <- 0.75
-      } else {
-        optimal_span <- span_grid[which.min(loocv_mse)]
+      }, warning = identity, error = identity)
+      if (is.numeric(prediction) && all(is.finite(prediction))) {
+        drift_log <- prediction
+        break
       }
     }
+    if (is.null(drift_log)) return(NULL)
     
-    # ── LOESS fit (single pass) ────────────────────────────────────
-    
-    loess_fit <- tryCatch(
-      loess(y ~ inj,
-            data    = df_loess,
-            span    = optimal_span,
-            degree  = degree,
-            family  = "gaussian",
-            control = loess.control(surface    = "direct",
-                                    statistics = "exact")),
-      error = function(e) NULL
-    )
-    
-    if (is.null(loess_fit)) return(NULL)
-    
-    # ── Drift prediction + correction ───────────────────────────────
-    
-    drift_log <- tryCatch(
-      predict(loess_fit, newdata = data.frame(inj = inj_order)),
-      error = function(e) rep(NA_real_, length(inj_order))
-    )
-    
-    if (anyNA(drift_log)) return(NULL)
-    
-    # Correct : subtract drift, anchor to QC median
-    
-    qc_median_log <- median(x_log[qc_ok], na.rm = TRUE)
-    x_adj_log     <- x_log - drift_log + qc_median_log
-    
-    # Back-transform log -> linear ; guard against floating-point negatives
-    
-    x_adj_lin <- pmax(10^x_adj_log - EPSILON, 0)
-    n_neg     <- sum(x_adj_lin == 0, na.rm = TRUE)
-    
-    # Return bundle for this feature
-    
-    list(
-      adj_vals    = x_adj_lin,
-      drift_vals  = pmax(10^drift_log - EPSILON, 0),
-      n_zeroed    = n_neg,
-      chosen_span = optimal_span
-    )
+    # Anchor the corrected signal to the batch QC median and return to linear units.
+    adjusted <- pmax(10^(x_log - drift_log + stats::median(qc_data$y)) - epsilon, 0)
+    drift <- pmax(10^drift_log - epsilon, 0)
+    if (any(is.infinite(adjusted)) || any(!is.finite(drift))) return(NULL)
+    list(adjusted = adjusted, drift = drift, n_zeroed = sum(adjusted == 0, na.rm = TRUE),
+         model = model, k_eff = if (model == "spline") k_eff else NA_integer_)
   }
+  environment(fit_feature) <- asNamespace("base")
   
-  # ===========================================================================
-  # Main loop — iterate over batches, then features
-  # ===========================================================================
-  
-  batches   <- unique(metadata$Batch)
-  n_batches <- length(batches)
-  
-  for (b_idx in seq_along(batches)) {
-    
-    b <- batches[b_idx]
-    
-    samples_in_batch <- intersect(
-      metadata$SampleName[metadata$Batch == b],
-      colnames(data_lin)
-    )
-    if (length(samples_in_batch) == 0L) next
-    
-    inj_order <- setNames(
-      metadata$OrderInjection[match(samples_in_batch, metadata$SampleName)],
-      samples_in_batch
-    )
-    
-    qc_batch <- intersect(samples_in_batch, qc_names_global)
-    
-    # Skip batch if fewer than 3 QC samples
-    
-    if (length(qc_batch) < 3L) {
-      skipped_batches <- c(skipped_batches, as.character(b))
-      warning(sprintf(
-        "Batch '%s' skipped : only %d QC sample(s) available (minimum 3 required).",
-        b, length(qc_batch)
-      ))
-      next
-    }
-    
-    if (AUTO_SPAN) {
-      message(sprintf(
-        "[LOESS] Batch '%s' — running LOOCV span selection on %d features x %d QC points...",
-        b, nrow(data_lin), length(qc_batch)
-      ))
-    }
-    
-    # incProgress : Reporting progress
-    
-    incProgress(1 / n_batches, detail = paste("Batch:", b))
-    
-    # Process all features sequentially
-    
-    for (f in seq_len(nrow(data_lin))) {
-      
-      res <- correct_one_feature(
-        f                = f,
-        data_log         = data_log,
-        samples_in_batch = samples_in_batch,
-        inj_order        = inj_order,
-        qc_batch         = qc_batch,
-        span             = span,
-        AUTO_SPAN        = AUTO_SPAN,
-        degree           = degree,
-        n_span_grid      = n_span_grid,
-        EPSILON          = EPSILON
-      )
-      
-      if (is.null(res)) next
-      
-      adjusted[f, samples_in_batch] <- res$adj_vals
-      drift_matrix[f, samples_in_batch] <- res$drift_vals
-      n_zeroed_total <- n_zeroed_total + res$n_zeroed
-      
-      # Store chosen span for diagnostics
-      
-      span_log[[paste(rownames(data_lin)[f], b, sep = "|")]] <- res$chosen_span
-    }
+  # Summarize QC intensities for the initial decision.
+  qc_orders <- inj_all[qc_valid]
+  sum_before <- colSums(data_lin[, qc_valid, drop = FALSE], na.rm = TRUE)
+  qc_overview <- data.frame(Injection = qc_orders, LogSum = log10(sum_before + epsilon))
+  qc_overview <- qc_overview[is.finite(qc_overview$Injection) & is.finite(qc_overview$LogSum), , drop = FALSE]
+  lm_equation <- "No QC intensities with a usable injection order."
+  if (nrow(qc_overview)) {
+    coefficients <- coef(lm(LogSum ~ Injection, data = qc_overview))
+    lm_equation <- sprintf("Linear regression : y = %.4f x + %.4f", coefficients[2], coefficients[1])
   }
+  total_rcv_before <- mad(sum_before, constant = 1, na.rm = TRUE) / median(sum_before, na.rm = TRUE)
   
-  if (n_zeroed_total > 0L) {
-    message(sprintf(
-      "[LOESS] %d value(s) forced to 0 after back-conversion (log artefact on near-absent features).",
-      n_zeroed_total
-    ))
-  }
-  
-  # Return
-  
-  list(
-    data            = as.data.frame(adjusted),
-    drift           = as.data.frame(drift_matrix),
-    parameters      = list(
-      span_mode   = if (AUTO_SPAN) "LOOCV_per_feature" else "fixed",
-      span_fixed  = span,
-      degree      = degree,
-      n_span_grid = n_span_grid,
-      epsilon     = EPSILON
-    ),
-    rcv_before      = compute_rcv(data_lin),
-    rcv_after       = compute_rcv(adjusted),
-    skipped_batches = skipped_batches,
-    n_zeroed        = n_zeroed_total,
-    span_log        = span_log
-  )
-}
-
-# -----------------------------------------------------------------------------
-# GUI 1 — Initial decision (run LOESS or not)
-# -----------------------------------------------------------------------------
-
-run_loess_decision_gui <- function(input_data, metadata_table, qc_names) {
-  
-  EPSILON  <- 1e-9
-  qc_valid <- intersect(colnames(input_data), qc_names)
-  inj_all  <- setNames(
-    metadata_table$OrderInjection[match(colnames(input_data), metadata_table$SampleName)],
-    colnames(input_data)
-  )
-  
-  sum_qc <- colSums(input_data[, qc_valid, drop = FALSE], na.rm = TRUE)
-  inj_qc <- inj_all[qc_valid]
-  
-  df_qc <- data.frame(
-    Injection = inj_qc,
-    LogSum    = log10(sum_qc + EPSILON)
-  )
-  
-  # For each batch, count how many QC samples are present
-  
-  qc_per_batch <- do.call(rbind, lapply(unique(metadata_table$Batch), function(b) {
-    
-    samples_in_batch <- metadata_table$SampleName[metadata_table$Batch == b]
-    n_qc             <- sum(samples_in_batch %in% qc_valid)
-    
-    data.frame(
-      Batch   = as.character(b),
-      N_QC    = n_qc,
-      Status  = dplyr::case_when(
-        n_qc < 3  ~ "ERROR — will be skipped (< 3 QC)",
-        n_qc < 8  ~ "WARNING — low QC count (> 8 recommended)",
-        TRUE       ~ "OK"
-      )
-    )
-  }))
-  
-  # Build plot and stats
-  
-  fit_lm <- lm(LogSum ~ Injection, data = df_qc)
-  lm_eq  <- sprintf("Linear regression : y = %.4f x + %.4f",
-                    coef(fit_lm)[2], coef(fit_lm)[1])
-  rcv    <- mad(sum_qc, constant = 1, na.rm = TRUE) /
-    median(sum_qc, na.rm = TRUE) * 100
-  
-  plot_decision <- ggplot(df_qc, aes(x = Injection, y = LogSum)) +
-    geom_point(color = "salmon", size = 3) +
-    geom_smooth(method = "lm", se = FALSE, color = "firebrick") +
-    labs(title = "QC samples — before correction",
-         x     = "Injection order",
-         y     = "log10(Sum of intensities)") +
-    coord_cartesian(
-      ylim = c(min(df_qc$LogSum, na.rm = TRUE) - 1,
-               max(df_qc$LogSum, na.rm = TRUE) + 1)
-    ) +
-    theme_minimal() +
-    theme(plot.title = element_text(hjust = 0.5))
-  
-  # Shiny UI
-  
-  ui <- fluidPage(
-    titlePanel("QC Overview — LOESS Decision"),
-    sidebarLayout(
-      sidebarPanel(
-        checkboxInput("run_loess", "Do you want to apply LOESS correction ?", value = TRUE),
-        actionButton("submit", "Confirm", class = "btn-success"),
-        hr(),
-        h4("rCV (sum of QC intensities):"),
-        textOutput("rcv_text"),
-        br(),
-        helpText("A high rCV or a non-zero slope indicate significant drift."),
-        hr(),
-        
-        # QC per batch summary
-        
-        h4("QC samples per batch:"),
-        tableOutput("qc_batch_table"),
-        helpText(tags$p(
-          tags$span("\u26a0", style = "color:#ffc107;"),
-          " < 8 QC per batch : non-linear correction may be unreliable ",
-          tags$em("(Broadhurst et al. 2018, Metabolomics)"), "."
+  method_tab <- tabPanel(
+    "Method & reference",
+    htmltools::singleton(tags$head(tags$style(HTML("
+      .tgam-method { max-width: 860px; padding: 18px 0; }
+      .tgam-method-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 12px;
+      }
+      .tgam-method-card {
+        padding: 14px 16px;
+        border: 1px solid #dce5ed;
+        border-radius: 8px;
+        background: #f7fafc;
+      }
+      .tgam-method-card h4 { margin: 0 0 8px; color: #233e55; font-size: 15px; font-weight: 600; }
+      .tgam-method-card p { margin: 0; color: #34495a; line-height: 1.55; }
+      .tgam-method-reference {
+        display: inline-block;
+        margin: 14px 0 0;
+        padding: 8px 12px;
+        border: 1px solid #dce5ed;
+        border-radius: 6px;
+      }
+      @media (max-width: 767px) {
+        .tgam-method-grid { grid-template-columns: 1fr; }
+      }
+    ")))),
+    tags$div(
+      class = "tgam-method",
+      tags$div(
+        class = "tgam-method-grid",
+        tags$section(
+          class = "tgam-method-card",
+          h4("Spline for the drift curve"),
+          p("Signal drift can change direction or speed during a run.",
+            "A thin-plate spline follows gradual changes, and REML selects how smooth the curve should be.")
         ),
-        tags$p(
-          tags$span("\u2716", style = "color:#dc3545;"),
-          " < 3 QC per batch : batch will be skipped entirely."
-        ))
-      ),
-      mainPanel(
-        plotOutput("qc_plot", height = "400px"),
-        verbatimTextOutput("lm_formula")
-      )
-    )
-  )
-  
-  # Shiny server — display only, no computation
-  
-  server <- function(input, output, session) {
-    output$qc_plot    <- renderPlot({ plot_decision })
-    output$lm_formula <- renderPrint({ cat(lm_eq) })
-    output$rcv_text   <- renderText({ sprintf("%.2f %%", rcv) })
-    
-    output$qc_batch_table <- renderTable({
-      qc_per_batch
-    },
-    striped = TRUE,
-    hover   = TRUE,
-    colnames = TRUE, digits = 0)
-    
-    observeEvent(input$submit, stopApp(input$run_loess))
-  }
-  
-  runApp(shinyApp(ui, server), launch.browser = TRUE)
-}
-
-# -----------------------------------------------------------------------------
-# GUI 2 — Parameters adjustment and validation
-# -----------------------------------------------------------------------------
-
-run_loess_validation_gui <- function(input_data, metadata_table, qc_names) {
-  
-  EPSILON  <- 1e-9
-  qc_valid <- intersect(colnames(input_data), qc_names)
-  
-  # Shiny UI
-  
-  ui <- fluidPage(
-    titlePanel("LOESS Correction Validation"),
-    sidebarLayout(
-      sidebarPanel(
-        
-        # LOESS parameters
-        
-        h4("LOESS parameters"),
-        radioButtons("span_mode", "Span selection:",
-                     choices  = c("Auto — LOOCV per feature (recommended)" = "auto",
-                                  "Manual — fixed span"                    = "fixed"),
-                     selected = "auto"),
-        numericInput("degree", "Degree of the polynomials to be used :",
-                     value = 1, min = 1, max = 2, step = 1),
-        conditionalPanel(
-          condition = "input.span_mode == 'fixed'",
-          sliderInput("span", "Span:",
-                      min = 0.2, max = 1.0, value = 0.75, step = 0.05)
+        tags$section(
+          class = "tgam-method-card",
+          h4("Student-t errors for unusual QC measurements"),
+          p("The Student-t distribution allows occasional large residuals.",
+            "An unusual QC measurement then has less influence on the drift curve.")
         ),
-        helpText(tags$p("Auto : optimal span selected by LOOCV for each feature ", tags$em("(Dunn et al. 2011, Nature)"),
-                        ".")),
-        br(),
-        
-        actionButton("run_loess", "Run / Recalculate", class = "btn-primary"),
-        hr(),
-        
-        # Feature navigation
-        
-        actionButton("random_feature", "Random feature"),
-        br(), br(),
-        
-        # Skipped batch alerts
-        
-        uiOutput("batch_warnings"),
-        hr(),
-        
-        # rCV summary
-        
-        h4("Median rCV per feature"),
-        tableOutput("rcv_table"),
-        hr(),
-        
-        # Final decision
-        
-        p(strong("Are the corrections acceptable ?")),
-        actionButton("accept", "Accept", class = "btn-success"),
-        actionButton("reject", "Modify parameters and recalculate", class = "btn-warning")
-      ),
-      mainPanel(
-        plotOutput("feature_plot",   height = "450px"),
-        br(),
-        plotOutput("qc_global_plot", height = "400px")
-      )
-    )
-  )
-  
-  # Shiny server — calls pure functions, no logic duplication
-  
-  server <- function(input, output, session) {
-    
-    # Recompute correction only on explicit user action (Run / Recalculate)
-    
-    loess_result <- eventReactive(input$run_loess, {
-      
-      current_span <- if (input$span_mode == "fixed") input$span else NULL
-      
-      withProgress(message = "Calculating LOESS...", value = 0, {
-        perform_loess_correction(
-          data        = input_data,
-          metadata    = metadata_table,
-          qc_names    = qc_valid,
-          span        = current_span,
-          degree      = input$degree,
-          n_span_grid = 12L
+        tags$section(
+          class = "tgam-method-card",
+          h4("Basis dimension k and linear fallback"),
+          p("For each feature and batch, k is capped at the usable QC count minus one.",
+            "For example, with five usable QCs, k is at most 4.",
+            "If a spline is unavailable, the code tries a straight line with Student-t errors.")
+        ),
+        tags$section(
+          class = "tgam-method-card",
+          h4("Applying the correction"),
+          p("Only QC samples estimate the curve. The correction applies to all samples in the batch.",
+            "On the log10 scale, it subtracts the fitted drift and adds the batch QC median.",
+            "Intensities are then returned to their original units.")
         )
-      })
+      ),
+      p(class = "tgam-method-reference",
+        tags$a("Vynck et al. (2026)", href = "https://pmc.ncbi.nlm.nih.gov/articles/PMC13295091/",
+               target = "_blank", rel = "noopener noreferrer"))
+    )
+  )
+  
+  # Show QC overview and correction validation as two steps of the same Shiny app.
+  ui <- fluidPage(
+    conditionalPanel(
+      "!input.confirm_tgam",
+      titlePanel("QC Overview — tGAM Decision"),
+      sidebarLayout(
+        sidebarPanel(
+          checkboxInput("enable_tgam", "Do you want to apply tGAM correction ?", value = TRUE),
+          actionButton("confirm_tgam", "Confirm", class = "btn-success"),
+          hr(), h4("rCV (sum of QC intensities):"), textOutput("rcv_text"), br(),
+          helpText("The slope shows the direction of the trend with injection order.",
+                   "The rCV summarizes the spread across QC injections."),
+          hr(), h4("QC samples per batch:"), tableOutput("qc_batch_table"),
+          helpText(
+            tags$p(tags$span("\u26a0", style = "color:#ffc107;"),
+                   " < 8 QC per batch : non-linear correction may be unreliable ",
+                   tags$em("(Broadhurst et al. 2018, Metabolomics)"), "."),
+            tags$p(tags$span("\u2716", style = "color:#dc3545;"),
+                   " If a batch has fewer than 3 QC samples with valid injection order, correction is skipped for all batches.")
+          )
+        ),
+        mainPanel(
+          tabsetPanel(
+            tabPanel("QC overview", br(), plotOutput("qc_overview", height = "400px"),
+                     verbatimTextOutput("lm_formula")),
+            method_tab
+          )
+        )
+      )
+    ),
+    conditionalPanel(
+      "input.confirm_tgam > 0 && input.enable_tgam",
+      titlePanel("tGAM Correction Validation"),
+      sidebarLayout(
+        sidebarPanel(
+          h4("tGAM parameters"),
+          numericInput("k", "Basis dimension (k)", value = 5L, min = 3L, step = 1L),
+          helpText("Default 5. Lower k limits how much the curve can bend. The number of usable QCs also caps k."),
+          br(), actionButton("run_tgam", "Run / Recalculate", class = "btn-primary"), hr(),
+          actionButton("random_feature", "Random feature"), br(), br(),
+          uiOutput("batch_warnings"), textOutput("fit_summary"), hr(),
+          h4("Median rCV per feature"), tableOutput("rcv_table"), hr(),
+          p(strong("Are the corrections acceptable ?")),
+          actionButton("accept", "Accept", class = "btn-success"),
+          actionButton("reject", "Modify parameters and recalculate", class = "btn-warning")
+        ),
+        mainPanel(
+          tabsetPanel(
+            tabPanel("Results", br(), plotOutput("feature_plot", height = "450px"), br(),
+                     plotOutput("qc_global_plot", height = "400px")),
+            method_tab
+          )
+        )
+      )
+    )
+  )
+  
+  server <- function(input, output, session) {
+    # Initial QC overview and user decision.
+    output$qc_overview <- renderPlot({
+      ggplot(qc_overview, aes(Injection, LogSum)) +
+        geom_point(color = "salmon", size = 3) +
+        geom_smooth(method = "lm", se = FALSE, color = "firebrick") +
+        labs(title = "QC samples — before correction", x = "Injection order",
+             y = "log10(Sum of intensities)") +
+        coord_cartesian(ylim = if (nrow(qc_overview)) range(qc_overview$LogSum) + c(-1, 1)) +
+        theme_minimal() + theme(plot.title = element_text(hjust = 0.5))
+    })
+    output$lm_formula <- renderPrint({ cat(lm_equation) })
+    output$rcv_text <- renderText({ sprintf("%.2f %%", total_rcv_before * 100) })
+    output$qc_batch_table <- renderTable(qc_per_batch, striped = TRUE, hover = TRUE, digits = 0)
+    observeEvent(input$confirm_tgam, {
+      if (!isTRUE(input$enable_tgam)) stopApp(NULL)
     })
     
-    # Rebuild QC plot whenever correction changes
+    # Recalculate on demand. Check all batches before fitting any feature.
+    tgam_result <- eventReactive(input$run_tgam, {
+      k <- input$k
+      req(isTRUE(input$enable_tgam), input$confirm_tgam > 0L, length(k) == 1L,
+          is.finite(k), k >= 3L, k == floor(k))
+      adjusted <- data_lin
+      drift <- matrix(NA_real_, nrow(data_lin), ncol(data_lin), dimnames = dimnames(data_lin))
+      n_zeroed <- 0L
+      fit_counts <- empty_counts
+      fit_log <- list()
+      n_workers <- 0L
+      skipped_batches <- low_qc_batches
+      skip_reason <- NULL
+      
+      if (length(skipped_batches)) {
+        skip_reason <- "insufficient_qc"
+      } else if (length(batch_samples) && nrow(data_lin)) {
+        # Run feature fits in parallel and restore the caller's future plan on exit.
+        n_workers <- min(workers, parallelly::availableCores(), nrow(data_lin))
+        data_log <- log10(data_lin + epsilon)
+        previous_plan <- if (n_workers > 1L) future::plan("list")
+        apply_features <- if (n_workers > 1L) future.apply::future_lapply else lapply
+        withProgress(message = "Calculating tGAM...", value = 0, {
+          tryCatch({
+            if (n_workers > 1L) future::plan(future.callr::callr, workers = n_workers)
+            for (batch_id in names(batch_samples)) {
+              samples <- batch_samples[[batch_id]]
+              incProgress(1 / length(batch_samples),
+                          detail = sprintf("Batch %s (%d workers)", batch_id, n_workers))
+              batch_fits <- apply_features(
+                asplit(data_log[, samples, drop = FALSE], 1L), fit_feature,
+                inj_order = inj_all[samples], qc_batch = batch_qcs[[batch_id]],
+                k = k, epsilon = epsilon
+              )
+              if (all(vapply(batch_fits, is.null, logical(1)))) {
+                skipped_batches <- batch_id
+                skip_reason <- "no_feature_fits"
+                break
+              }
+              for (f in seq_along(batch_fits)) {
+                fit <- batch_fits[[f]]
+                if (is.null(fit)) {
+                  fit_counts[["uncorrected"]] <- fit_counts[["uncorrected"]] + 1L
+                  next
+                }
+                adjusted[f, samples] <- fit$adjusted
+                drift[f, samples] <- fit$drift
+                n_zeroed <- n_zeroed + fit$n_zeroed
+                fit_counts[[fit$model]] <- fit_counts[[fit$model]] + 1L
+                feature_id <- if (is.null(rownames(data_lin))) f else rownames(data_lin)[f]
+                fit_log[[paste(feature_id, batch_id, sep = "|")]] <- list(model = fit$model, k_eff = fit$k_eff)
+              }
+            }
+          }, finally = if (!is.null(previous_plan)) future::plan(previous_plan))
+        })
+      }
+      
+      # Roll back every batch if one batch could not be corrected.
+      if (length(skipped_batches)) {
+        adjusted <- data_lin
+        drift[,] <- NA_real_
+        n_zeroed <- 0L
+        fit_counts <- empty_counts
+        fit_log <- list()
+        message(sprintf("[tGAM] Correction skipped for all batches (%s): %s.",
+                        skip_reason, paste(skipped_batches, collapse = ", ")))
+      } else if (n_zeroed > 0L) {
+        message(sprintf("[tGAM] %d value(s) forced to 0 after back-conversion.", n_zeroed))
+      }
+      
+      # Compare the median feature-level QC rCV before and after correction.
+      rcv <- c(before = NA_real_, after = NA_real_)
+      qc_data <- list(before = data_lin[, qc_valid, drop = FALSE],
+                      after = adjusted[, qc_valid, drop = FALSE])
+      for (step in names(qc_data)) {
+        med <- matrixStats::rowMedians(qc_data[[step]], na.rm = TRUE)
+        mad <- matrixStats::rowMads(qc_data[[step]], constant = 1, na.rm = TRUE)
+        med[which(med == 0)] <- NA_real_
+        rcv[[step]] <- median(mad / med, na.rm = TRUE)
+      }
+      list(
+        adjusted_data = as.data.frame(adjusted), drift_matrix = as.data.frame(drift),
+        parameters = list(model = "tGAM", k = k, epsilon = epsilon, workers = n_workers),
+        rcv_before = rcv[["before"]], rcv_after = rcv[["after"]],
+        skipped_batches = as.character(skipped_batches), skip_reason = skip_reason,
+        n_zeroed = n_zeroed, fit_counts = fit_counts, fit_log = fit_log
+      )
+    })
     
+    # QC comparison plot, also used for the PDF export.
     qc_plot <- reactive({
-      req(loess_result())
-      build_qc_plot(
-        original_data = input_data,
-        adjusted_data = loess_result()$data,
-        metadata      = metadata_table,
-        qc_names      = qc_valid,
-        epsilon       = EPSILON
+      result <- tgam_result()
+      sum_after <- colSums(result$adjusted_data[, qc_valid, drop = FALSE], na.rm = TRUE)
+      df <- data.frame(Injection = qc_orders, Before = log10(sum_before + epsilon),
+                       After = log10(sum_after + epsilon)) %>%
+        pivot_longer(cols = c(Before, After), names_to = "Step", values_to = "LogSum")
+      df <- df[is.finite(df$Injection) & is.finite(df$LogSum), , drop = FALSE]
+      title <- "QC — Sum of intensities before / after tGAM"
+      if (!nrow(df)) {
+        return(ggplot() + labs(title = title, subtitle = "No QC intensities with a usable injection order.") +
+                 theme_minimal())
+      }
+      before <- coef(lm(LogSum ~ Injection, data = df, subset = Step == "Before"))
+      after <- coef(lm(LogSum ~ Injection, data = df, subset = Step == "After"))
+      total_rcv_after <- mad(sum_after, constant = 1, na.rm = TRUE) / median(sum_after, na.rm = TRUE)
+      annotation <- sprintf("Before: y = %.1ex + %.2f\nAfter:  y = %.1ex + %.2f\nrCV before: %.2f %%\nrCV after:  %.2f %%",
+                            before[2], before[1], after[2], after[1],
+                            total_rcv_before * 100, total_rcv_after * 100)
+      ggplot(df, aes(Injection, LogSum, color = Step)) +
+        geom_point(size = 3) + geom_smooth(method = "lm", se = FALSE) +
+        scale_color_manual(values = c(Before = "salmon", After = "green3")) +
+        annotate("text", x = max(df$Injection) * 0.75, y = max(df$LogSum),
+                 label = annotation, hjust = 0, vjust = 1, size = 3.5, color = "grey30") +
+        labs(title = title, x = "Injection order", y = "log10(Sum of intensities)", color = NULL) +
+        theme_minimal() + theme(plot.title = element_text(hjust = 0.5), legend.position = "bottom")
+    })
+    output$qc_global_plot <- renderPlot(qc_plot())
+    
+    # Plot the selected feature before and after correction, with the fitted drift.
+    selected_feature <- reactiveVal(if (nrow(data_lin)) sample.int(nrow(data_lin), 1L))
+    observeEvent(input$random_feature, {
+      if (nrow(data_lin)) selected_feature(sample.int(nrow(data_lin), 1L))
+    })
+    output$feature_plot <- renderPlot({
+      result <- tgam_result()
+      f <- selected_feature()
+      req(f)
+      colors <- c("Bio - before" = "salmon", "Bio - after" = "skyblue", "QC - before" = "brown",
+                  "QC - after" = "green3", "Estimated drift" = "black")
+      shapes <- setNames(c(21, 21, 24, 24, NA), names(colors))
+      df <- data.frame(
+        Sample = colnames(data_lin), Before = as.numeric(data_lin[f, ]),
+        After = as.numeric(result$adjusted_data[f, ]), Drift = as.numeric(result$drift_matrix[f, ]),
+        Injection = inj_all
       )
+      df_drift <- df[order(df$Injection), , drop = FALSE]
+      df <- df %>%
+        mutate(Type = ifelse(Sample %in% qc_valid, "QC", "Bio")) %>%
+        pivot_longer(cols = c(Before, After), names_to = "Condition", values_to = "Intensity") %>%
+        mutate(Group = paste(Type, "-", tolower(Condition)))
+      ggplot(df, aes(Injection, log10(Intensity + epsilon), color = Group, shape = Group)) +
+        geom_point(aes(fill = after_scale(color)), size = 3, alpha = 0.8) +
+        geom_line(data = df_drift, aes(Injection, log10(Drift + epsilon), color = "Estimated drift"),
+                  inherit.aes = FALSE, linewidth = 1, na.rm = TRUE) +
+        scale_color_manual(values = colors, breaks = names(colors)) +
+        scale_shape_manual(values = shapes, breaks = names(colors)) +
+        labs(title = paste("Feature :", rownames(input_data)[f]), x = "Injection order",
+             y = "log10(Intensity)", color = NULL, shape = NULL) +
+        theme_minimal() + theme(plot.title = element_text(hjust = 0.5), legend.position = "bottom") +
+        guides(color = guide_legend(override.aes = list(shape = unname(shapes))), shape = "none")
     })
     
-    # Random feature selection
-    
-    selected_feature <- reactiveVal(sample(x = seq_len(nrow(input_data)), size = 1L))
-    observeEvent(input$random_feature,
-                 selected_feature(sample(x = seq_len(nrow(input_data)), size = 1L)))
-    
-    # Rebuild feature plot whenever correction or selected feature changes
-    
-    feature_plot <- reactive({
-      req(loess_result())
-      build_feature_plot(
-        original_data = input_data,
-        adjusted_data = loess_result()$data,
-        drift_matrix  = loess_result()$drift,
-        feature_idx   = selected_feature(),
-        metadata      = metadata_table,
-        qc_names      = qc_valid,
-        epsilon       = EPSILON
-      )
-    })
-    
-    # Outputs — display only
-    
-    output$feature_plot   <- renderPlot({ feature_plot() })
-    output$qc_global_plot <- renderPlot({ qc_plot() })
-    
+    # Display fit diagnostics and wait for acceptance before exporting.
     output$rcv_table <- renderTable({
-      req(loess_result())
-      res <- loess_result()
-      data.frame(
-        Step                    = c("Before", "After"),
-        "Median_rCV" = sprintf("%.1f %%", c(res$rcv_before, res$rcv_after) * 100)
-      )
+      result <- tgam_result()
+      data.frame(Step = c("Before", "After"),
+                 Median_rCV = sprintf("%.1f %%", c(result$rcv_before, result$rcv_after) * 100))
     }, striped = TRUE, hover = TRUE)
-    
+    output$fit_summary <- renderText({
+      result <- tgam_result()
+      if (length(result$skipped_batches)) return(NULL)
+      counts <- result$fit_counts
+      sprintf("Feature-batch fits — spline %d, linear %d, uncorrected %d (%d workers)",
+              counts[["spline"]], counts[["linear"]], counts[["uncorrected"]], result$parameters$workers)
+    })
     output$batch_warnings <- renderUI({
-      req(loess_result())
-      skipped <- loess_result()$skipped_batches
-      if (length(skipped) == 0L) return(NULL)
+      result <- tgam_result()
+      if (!length(result$skipped_batches)) return(NULL)
+      reason <- if (identical(result$skip_reason, "insufficient_qc")) {
+        "Fewer than 3 QC samples with valid injection order."
+      } else {
+        "No feature could be corrected in the affected batch."
+      }
       div(
         style = "background:#fff3cd;border-left:4px solid #ffc107;padding:8px;border-radius:4px;",
-        icon("triangle-exclamation"),
-        strong(" Uncorrected batches (< 3 QC):"),
-        tags$ul(lapply(skipped, tags$li))
+        icon("triangle-exclamation"), strong(" tGAM correction skipped for all batches."),
+        p(reason), tags$ul(lapply(result$skipped_batches, tags$li))
       )
     })
-    
-    # Decision
-    
     observeEvent(input$accept, {
-      stopApp(list(
-        is_accepted    = TRUE,
-        loess_result   = loess_result(),
-        qc_global_plot = qc_plot()
-      ))
+      stopApp(list(result = tgam_result(), qc_plot = qc_plot()))
     })
-    
     observeEvent(input$reject, {
-      showNotification(
-        "Adjust the parameters and check the plots until you are satisfied.",
-        type     = "warning",
-        duration = 4
-      )
+      showNotification("Adjust the parameters and check the plots until you are satisfied.",
+                       type = "warning", duration = 4)
     })
   }
   
-  runApp(shinyApp(ui, server), launch.browser = TRUE)
+  # Export the accepted results and return them to the main script.
+  validation <- runApp(shinyApp(ui, server), launch.browser = TRUE)
+  if (is.null(validation)) {
+    message("tGAM correction cancelled by user.")
+    return(cancelled)
+  }
+  
+  result <- validation$result
+  stage <- file.path("2_Processing", "08_Intra_Batch_Drift_Correction")
+  write_json(
+    list(
+      parameters = result$parameters,
+      median_rCV_before_per_feature = result$rcv_before,
+      median_rCV_after_per_feature = result$rcv_after,
+      skipped_batches_less_than_3_QC = if (identical(result$skip_reason, "insufficient_qc")) {
+        result$skipped_batches
+      } else {
+        character(0)
+      },
+      skipped_batches = result$skipped_batches,
+      skip_reason = result$skip_reason,
+      n_values_forced_to_zero = result$n_zeroed,
+      feature_fit_counts = as.list(result$fit_counts)
+    ),
+    path = file.path(param_folder, stage, "tGAM_param.json"), pretty = TRUE, auto_unbox = TRUE
+  )
+  write.csv(result$adjusted_data, file.path(data_folder, stage, "output_step1_adjusted_tgam.csv"),
+            row.names = TRUE)
+  ggsave(file.path(chart_folder, stage, "tGAM_compar_plot_QC.pdf"), plot = validation$qc_plot,
+         width = 20, height = 10, bg = "white")
+  result
 }
 
 
@@ -7586,7 +7258,7 @@ perform_normalization <- function(input_data, metadata_table, qc_names,
               br(),
               "PQN may remove genuine global biological changes if they are interpreted as dilution. ",
               "BRDG corrects differences between batches, but does not estimate a separate dilution factor for each sample. ",
-              "Within-batch injection-order drift is handled by the preceding LOESS step, when enabled."
+              "Within-batch injection-order drift is handled by the preceding tGAM step, when enabled."
             )
           )
         )

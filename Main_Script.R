@@ -69,6 +69,7 @@ check_and_load("ggrepel", "0.9.6", FALSE, "Non-overlapping labels")
 check_and_load("ggtext", "0.1.2", FALSE, "Text Rendering Support for ggplot2")
 check_and_load("factoextra", "2.2.0", FALSE, "Multivariate visualization")
 check_and_load("matrixStats", "1.5.0", FALSE, "Efficient matrix stats")
+check_and_load("mgcv", desc = "Student-t GAM drift correction")
 check_and_load("e1071", "1.7.17", FALSE, "ML & stats tools")
 check_and_load("patchwork", "1.3.2", FALSE, "Combine ggplots")
 check_and_load("FactoMineR", "2.16", FALSE, "Multivariate analysis")
@@ -647,7 +648,7 @@ if (!is.null(imputation_results)) {
 #
 #  This is the official output point for downstream analyses.
 #
-#  All further processing steps (QC filtering, LOESS correction, normalization) act on
+#  All further processing steps (QC filtering, tGAM correction, normalization) act on
 #  this dataset if required.
 
 ##########################################################################################################
@@ -655,7 +656,7 @@ if (!is.null(imputation_results)) {
 
 
 ##########################################################################################################
-###################################  Pre-LOESS/Normalization permissive CV filtering (on QC)  ####################
+###################################  Pre-drift correction/normalization permissive CV filtering (on QC)  ####################
 
 # Function
 
@@ -676,11 +677,11 @@ if (!is.null(CV_results_pre_LOESS)) {
 
 
 ##########################################################################################################
-###################################  Intra-batch drift correction : LOESS  ###############################
+###################################  Intra-batch drift correction : tGAM  ###############################
 
 # Function
 
-loess_results <- apply_loess_drift_correction(
+tgam_results <- apply_tgam_drift_correction(
   input_data = step_df,
   metadata_table = metadata_table,
   qc_names = qc_without_outliers,
@@ -691,8 +692,8 @@ loess_results <- apply_loess_drift_correction(
 
 # Results
 
-if (!is.null(loess_results)) {
-  step_df <- loess_results$adjusted_data
+if (!is.null(tgam_results)) {
+  step_df <- tgam_results$adjusted_data
 }
 
 ##########################################################################################################
