@@ -11,6 +11,8 @@
 **License :** MIT\
 **Status :** Active development
 
+[Installation](#installation) · [Input Files](#inputs) · [How to Use](#usage)
+
 ------------------------------------------------------------------------
 
 ## Overview
@@ -33,7 +35,7 @@ The complete workflow is summarized in the diagram below :
 
 ### R version
 
-This workflow requires **R 4.5.2**. To install this exact version (and switch between versions easily if needed), see the rig installation instructions below.
+This workflow requires **R 4.5.2**. The Docker image includes this version. For a local installation, follow the rig instructions below.
 
 ### Computational requirements
 
@@ -58,7 +60,7 @@ The following values are indicative and can be adapted depending on the dataset 
 -   **Storage:** Additional disk space is required for `.mzML` files, intermediate objects, checkpoints, and generated results.
 -   **GPU:** GPU acceleration is not required for the current workflow.
 
-### CRAN packages (Exact versions are pinned in renv.lock)
+### CRAN packages (local versions recorded in `renv.lock`)
 
 The following packages are automatically installed and loaded by the main script :
 
@@ -120,9 +122,125 @@ The following packages are automatically installed and loaded by the main script
 
 ------------------------------------------------------------------------
 
+<a name="installation"></a>
+
 ### Installing on a new computer (step-by-step)
 
-If you are starting from a computer with nothing installed, follow these steps in order.
+Choose **one** method. **Docker** opens RStudio in your browser with the packages already installed. **RStudio Desktop** uses a local installation of R and the packages listed in `renv.lock`.
+
+#### Option A — Docker with RStudio Server
+
+The [Docker image (version 0.1.0)](https://github.com/users/Mael-Marquet/packages/container/package/metabolomics-rstudio) includes **R 4.5.2**, **Bioconductor 3.22** and **RStudio Server**. RStudio runs on your computer. The analysis starts only when you run a script.
+
+**1. Install Docker**
+
+Follow the instructions for your operating system.
+
+-   **Windows (Intel or AMD)** — In **Task Manager → Performance → CPU**, check that **Virtualization** is enabled. To install [WSL 2](https://learn.microsoft.com/en-us/windows/wsl/install) for the first time, run this command in **PowerShell as administrator**.
+
+    ```powershell
+    wsl --install --no-distribution
+    ```
+
+    Restart Windows if prompted. Run `wsl --update` in PowerShell. Download [Docker Desktop for Windows](https://docs.docker.com/desktop/setup/install/windows-install/) for **x86_64 (AMD64)**, run the installer and keep **WSL 2** selected if prompted.
+
+-   **macOS** — Check **Apple menu → About This Mac**. Download [Docker Desktop for Mac](https://docs.docker.com/desktop/setup/install/mac-install/) for **Apple silicon** or **Intel**, open `Docker.dmg` and drag Docker to **Applications**. On Apple silicon, Docker runs this `linux/amd64` image through emulation, which can slow down processing.
+
+-   **Linux (x86_64)** — Select your distribution in the [Docker Desktop for Linux installation guide](https://docs.docker.com/desktop/setup/install/linux/) and follow the installation steps.
+
+Open **Docker Desktop**, complete the initial setup and wait for the Docker engine to start.
+
+**2. Download the workflow and open a terminal**
+
+The workflow scripts come with the repository. On its GitHub page, click **Code → Download ZIP** or use a copy of the ZIP shared with you. **Extract the archive** before continuing. If you already cloned the repository, use your local copy.
+
+Find the folder that contains `Main_Script.R` and `assets/`. Open a terminal **in that folder** so Docker can share it with RStudio.
+
+-   **Windows** — In File Explorer, press **Alt+D**, type `powershell` and press **Enter**.
+-   **macOS** — Open Terminal, type `cd` followed by a space, drag the folder from Finder into Terminal and press **Return**.
+-   **Linux** — Right-click inside the folder and select **Open in Terminal**.
+
+Check that Docker is ready by running the following command in this terminal.
+
+```bash
+docker info --format '{{.OSType}}'
+```
+
+The expected output is `linux`. If you see `windows`, choose **Switch to Linux containers** from the Docker Desktop menu.
+
+**3. Start RStudio Server**
+
+Copy the entire command for your operating system. Docker downloads the image on the first run and reuses it on subsequent runs.
+
+**Windows — PowerShell**
+
+```powershell
+docker run --rm -d --name metabolomics --platform linux/amd64 `
+  -p 127.0.0.1:8787:8787 `
+  --mount "type=bind,source=$($PWD.Path),target=/home/rstudio/project" `
+  ghcr.io/mael-marquet/metabolomics-rstudio:0.1.0
+```
+
+**macOS / Linux — Terminal**
+
+```bash
+docker run --rm -d --name metabolomics --platform linux/amd64 \
+  -p 127.0.0.1:8787:8787 \
+  --mount "type=bind,source=$PWD,target=/home/rstudio/project" \
+  ghcr.io/mael-marquet/metabolomics-rstudio:0.1.0
+```
+
+**4. Sign in to RStudio**
+
+Display the login details in the same terminal.
+
+```bash
+docker logs metabolomics
+```
+
+1. Find the line beginning with `The password is set to`. If it has not appeared yet, wait a few seconds and run the command again.
+2. Open [http://localhost:8787](http://localhost:8787) in your browser. Sign in as **`rstudio`** using the password from the logs.
+3. In the **Files** pane, click **project**. You should see the scripts from the folder you opened in step 2.
+
+To check the installation, run these two lines in the **RStudio Console**.
+
+```r
+getRversion()
+packageVersion("xcms")
+```
+
+You should see `4.5.2` and `4.8.0`, respectively.
+
+> **Setup is complete.** When you are ready to start an analysis, see [How to Use](#usage) to run the full workflow or work step by step.
+>
+> **Package versions** — `Main_Script.R` may display version warnings. For example, it expects `shiny` 1.12.1 and the image includes 1.14.0. The `renv::restore()` step applies only to the local installation.
+
+**5. Choose where to save your analysis**
+
+When the Shiny window asks for the **Project Root Directory**, enter `/home/rstudio/project/analyse`. The workflow creates the `analyse` folder on your computer, next to `Main_Script.R`.
+
+| Task | Location in your workflow folder |
+|---|---|
+| Copy your `.mzML` files when prompted | `analyse/mzML/mzML_data/` |
+| Find the example metadata file | `analyse/Metadata/Metadata_Example.xlsx` |
+| Check saved tables, charts and parameters | `analyse/Results/` |
+| Find the `.RData` checkpoints | `analyse/Rdata_checkpoint/` |
+
+In Shiny, select your completed metadata file under **Upload CSV or Excel file**.
+
+**6. Stop and reopen RStudio**
+
+Save your work in **project**, then run the following command in PowerShell or Terminal.
+
+```bash
+docker stop metabolomics
+```
+
+The `--rm` option removes the container when it stops. Files saved under **project** stay on your computer.
+
+To reopen RStudio, start Docker Desktop, open a terminal in the same workflow folder and repeat **steps 3 and 4**. Each new container generates a new password.
+
+#### Option B — RStudio Desktop
 
 **1. Install R**
 
@@ -207,7 +325,7 @@ Download and install [RStudio Desktop](https://posit.co/download/rstudio-desktop
 
 **4. Install Git**
 
-Git is required to download (clone) the repository from GitHub. Download and install [Git](https://git-scm.com/download/win).
+Git is required to download (clone) the repository from GitHub. Download and install [Git](https://git-scm.com/downloads).
 
 **5. Clone the repository**
 
@@ -219,23 +337,22 @@ https://github.com/Mael-Marquet/Metabolomic-workflow-for-untargeted-LC-MS-MS.git
 
 Choose a folder on your computer and click **Create Project**. RStudio will download the repository and open it automatically.
 
-*(Alternative : open a terminal, run `git clone https://github.com/Mael-Marquet/Metabolomic-workflow-for-untargeted-LC-MS-MS.git`, then open the `.Rproj` file inside the downloaded folder.)*
+*Alternatively, run* `git clone https://github.com/Mael-Marquet/Metabolomic-workflow-for-untargeted-LC-MS-MS.git` *in a terminal. In RStudio, select **File → New Project → Existing Directory** and choose the cloned folder.*
 
 **6. Restore the exact package environment**
 
 The repository includes a `renv.lock` file that records the exact version of every package used during development, so your environment matches the one this workflow was built and tested on.
 
-The following files are already included in the repository — no manual setup needed :
+Check that you can see `renv.lock` at the project root in the **Files** pane. In the **RStudio Console**, install `renv` and activate it for this project.
 
--   `renv.lock` — the snapshot of all package versions
--   `renv/` — the renv internal folder
--   `.Rprofile` — automatically activates renv when the project is opened
-
-Once the project is open in RStudio :
-
-``` r
-# R console
+```r
 install.packages("renv")
+renv::activate()
+```
+
+After the R session restarts, restore the packages listed in `renv.lock`.
+
+```r
 renv::restore()
 ```
 
@@ -261,6 +378,8 @@ This step is recommended — the `check_and_load()` function in the main script 
 
 ------------------------------------------------------------------------
 
+<a name="inputs"></a>
+
 ## Input Files
 
 The workflow expects the following input files:
@@ -276,6 +395,8 @@ The workflow expects the following input files:
 -   A guide containing instructions, along with an example, will be provided when the code is run.
 
 ------------------------------------------------------------------------
+
+<a name="usage"></a>
 
 ## How to Use
 
