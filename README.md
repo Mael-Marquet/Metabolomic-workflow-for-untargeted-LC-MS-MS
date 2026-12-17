@@ -559,7 +559,7 @@ All outputs are automatically saved and organized following the `Results/` direc
     |   │   ├── 04_Sample_Outlier_Exclusion/
     |   │   ├── 05_Missing_Value_Filter/
     |   │   ├── 06_Missing_Value_Imputation/
-    |   │   ├── 07_Permissive_CV_pre_LOESS/
+    |   │   ├── 07_Permissive_CV/
     |   │   ├── 08_Intra_Batch_Drift_Correction/
     |   │   ├── 09_Normalization/
     |   │   ├── 10_Strict_CV/
@@ -578,7 +578,7 @@ All outputs are automatically saved and organized following the `Results/` direc
     |   │   ├── 04_Sample_Outlier_Exclusion/
     |   │   ├── 05_Missing_Value_Filter/
     |   │   ├── 06_Missing_Value_Imputation/
-    |   │   ├── 07_Permissive_CV_pre_LOESS/
+    |   │   ├── 07_Permissive_CV/
     |   │   ├── 08_Intra_Batch_Drift_Correction/
     |   │   ├── 09_Normalization/
     |   │   ├── 10_Strict_CV/
@@ -597,7 +597,7 @@ All outputs are automatically saved and organized following the `Results/` direc
         │   ├── 04_Sample_Outlier_Exclusion/
         │   ├── 05_Missing_Value_Filter/
         │   ├── 06_Missing_Value_Imputation/
-        │   ├── 07_Permissive_CV_pre_LOESS/
+        │   ├── 07_Permissive_CV/
         │   ├── 08_Intra_Batch_Drift_Correction/
         │   ├── 09_Normalization/
         │   ├── 10_Strict_CV/
