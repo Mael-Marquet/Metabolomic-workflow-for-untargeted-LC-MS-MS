@@ -1,6 +1,12 @@
 ##################################################
-# PACKAGE CHECK + INSTALL + LOAD FUNCTION
+# PACKAGE CHECK + LOAD
 ##################################################
+
+
+if (requireNamespace("rstudioapi", quietly = TRUE) && rstudioapi::isAvailable()) {
+  script_dir <- dirname(rstudioapi::getActiveDocumentContext()$path)
+  if (file.exists(file.path(script_dir, "Modules.R"))) setwd(script_dir)
+}
 
 check_and_load <- function(pkg, version = NULL, bioc = FALSE, desc = "") {
   
@@ -171,18 +177,15 @@ check_and_load("MsBackendMsp", "1.14.0", TRUE, "Import/export of MS/MS spectra i
 #######################################################################################################################
 ############################################### Loading modules functions #############################################
 
-# Locates the source file and sets the working directory
 
-setwd(dirname(rstudioapi::getActiveDocumentContext()$path))
-
-source(file = "Modules.R")
+source(file = "Modules.R", encoding = "UTF-8")
 
 
 #######################################################################################################################
 ###################################  Initialization + FileTree + Metadata  ############################################
 
 
-source(file = "Initialization.R")
+source(file = "Initialization.R", encoding = "UTF-8")
 
 
 #######################################################################################################################
@@ -656,11 +659,11 @@ if (!is.null(imputation_results)) {
 
 
 ##########################################################################################################
-###################################  Pre-drift correction/normalization permissive CV filtering (on QC)  ####################
+###################################  Permissive CV filtering on QC samples  ####################
 
 # Function
 
-CV_results_pre_LOESS <- apply_exploratory_CV_filter(
+permissive_cv_results <- apply_exploratory_CV_filter(
   input_data = step_df,
   qc_names = qc_without_outliers,
   metadata_table = metadata_table,
@@ -670,8 +673,8 @@ CV_results_pre_LOESS <- apply_exploratory_CV_filter(
 
 # Results
 
-if (!is.null(CV_results_pre_LOESS)) {
-  step_df <- CV_results_pre_LOESS$filtered_data
+if (!is.null(permissive_cv_results)) {
+  step_df <- permissive_cv_results$filtered_data
 }
 
 
@@ -1106,6 +1109,30 @@ run_all_hypotheses(metadata_table = metadata_table,
                    data_folder = data_folder, 
                    param_folder = param_folder,
                    outliers = outliers)
+
+##########################################################################################################
+#####################################    GLOBAL PDF REPORT    ############################################
+##########################################################################################################
+
+# La génération utilise les résultats sauvegardés par run_all_hypotheses().
+# Pour une étude déjà traitée, exécuter uniquement les deux lignes suivantes en retirant le #.
+# source("Modules.R", encoding = "UTF-8")
+# generate_global_report()
+
+if (!identical(get0("global_report_config", ifnotfound = NULL), FALSE)) {
+  tryCatch({
+    generate_global_report(
+      data_folder  = data_folder,
+      chart_folder = chart_folder,
+      param_folder = param_folder,
+      main_folder  = main_folder,
+      config       = get0("global_report_config", ifnotfound = NULL)
+    )
+  }, error = function(e) {
+    message("Rapport PDF non généré. ", conditionMessage(e),
+            "\nLes analyses sont conservées. Pour réessayer, exécuter generate_global_report(main_folder).")
+  })
+}
 
 
 ##########################################################################################################

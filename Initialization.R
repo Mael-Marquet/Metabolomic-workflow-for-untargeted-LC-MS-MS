@@ -503,7 +503,7 @@ processing_sub <- c(
   "04_Sample_Outlier_Exclusion",
   "05_Missing_Value_Filter",
   "06_Missing_Value_Imputation",
-  "07_Permissive_CV_pre_LOESS",
+  "07_Permissive_CV",
   "08_Intra_Batch_Drift_Correction",
   "09_Normalization",
   "10_Strict_CV",
@@ -610,7 +610,7 @@ show_warning <- function(mzML_folder) {
                      h3(tags$b("\U0001F4CC Important :"),
                         " All acquired samples ",
                         tags$b("must be at the same concentration.")
-                        )
+                     )
                  ),
                  
                  uiOutput("non_mzml_warning"),
@@ -687,6 +687,14 @@ param_folder <- paste0(main_folder, "/Results/Parameters") # Parameters folder
 data_folder <- paste0(main_folder, "/Results/Data") # Data folder
 
 chart_folder <- paste0(main_folder, "/Results/Charts") # Chart folder
+
+# Rapport PDF global dans Results. Les analyses restent indépendantes du rapport.
+# NULL ouvre la configuration Shiny. FALSE désactive le rapport.
+# list() génère le PDF sans ouvrir Shiny. Exemple : list(annex = TRUE, n = 15L).
+# Rendu automatique avec les outils déjà disponibles. Aucune installation.
+# list(engine = "r") impose R seul. list(engine = "xelatex") exige les PDF vectoriels.
+# Sur une étude existante : source("Modules.R", encoding = "UTF-8") puis generate_global_report().
+global_report_config <- NULL
 
 Save_secu_folder <- paste0(main_folder, "/Rdata_checkpoint") # Save security folder
 

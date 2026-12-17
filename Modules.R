@@ -4497,7 +4497,7 @@ plot_total_intensity_injection <- function(input_data, metadata_table, blank_nam
       write_json(
         params,
         path       = file.path(param_folder, "2_Processing", "01_Quality Control",
-                               "Quality_Control_Pre_processing_params.json"),
+                               paste0("Quality_Control_", save_text, "_params.json")),
         pretty     = TRUE,
         auto_unbox = TRUE
       )
@@ -4505,7 +4505,7 @@ plot_total_intensity_injection <- function(input_data, metadata_table, blank_nam
       write.csv(
         df_base,
         file      = file.path(data_folder, "2_Processing", "01_Quality Control",
-                              "Quality_Control_Pre_processing_data.csv"),
+                              paste0("Quality_Control_", save_text, "_data.csv")),
         row.names = FALSE
       )
       
@@ -6080,7 +6080,7 @@ apply_exploratory_CV_filter <- function(input_data, qc_names, metadata_table, pa
     
     write_json(if (is.null(non_normal_prop)) "Not testable" else non_normal_prop,
                pretty = TRUE, auto_unbox = TRUE,
-               path = file.path(param_folder, "2_Processing", "07_Permissive_CV_pre_LOESS", "Propor_non_norma_var_permissive_CV.json"))
+               path = file.path(param_folder, "2_Processing", "07_Permissive_CV", "Propor_non_norma_var_permissive_CV.json"))
     
     return(normality_info)
   }
@@ -6258,7 +6258,7 @@ apply_exploratory_CV_filter <- function(input_data, qc_names, metadata_table, pa
   write_json(list(CV_threshold = CV_threshold, use_robust_CV = use_robust_CV,
                   normality = normality_info),
              pretty = TRUE, auto_unbox = TRUE, null = "null",
-             path = file.path(param_folder, "2_Processing", "07_Permissive_CV_pre_LOESS", "Permissive_CV_params.json"))
+             path = file.path(param_folder, "2_Processing", "07_Permissive_CV", "Permissive_CV_params.json"))
   
   # Save CV values
   
@@ -6266,7 +6266,7 @@ apply_exploratory_CV_filter <- function(input_data, qc_names, metadata_table, pa
     var = names(CV_values),
     CV = CV_values
   )
-  write.csv(cv_df, file = file.path(data_folder, "2_Processing", "07_Permissive_CV_pre_LOESS", "Permissive_CV_values.csv"),
+  write.csv(cv_df, file = file.path(data_folder, "2_Processing", "07_Permissive_CV", "Permissive_CV_values.csv"),
             row.names = FALSE)
   
   # Filter data based on CV threshold
@@ -6276,7 +6276,7 @@ apply_exploratory_CV_filter <- function(input_data, qc_names, metadata_table, pa
   
   # Save filtered data
   
-  write.csv(filtered_data, file = file.path(data_folder, "2_Processing", "07_Permissive_CV_pre_LOESS", "output_step1_permissive_CV_criteria.csv"),
+  write.csv(filtered_data, file = file.path(data_folder, "2_Processing", "07_Permissive_CV", "output_step1_permissive_CV_criteria.csv"),
             row.names = TRUE)
   
   # Return results
@@ -8269,6 +8269,16 @@ perform_data_scaling <- function(input_data, qc_names, non_normal_prop_BIO,
 ########################################################################################################################
 ########################################################################################################################
 
+# Comparer la p-valeur au seuil avant de l'arrondir pour les figures et le rapport.
+format_perm_p <- function(p, plot = FALSE, label = FALSE) {
+  if (!length(p) || is.na(p)) return(p)
+  if (is.numeric(p) && p > 0 && p < 0.001) p <- "< 0.001"
+  if (plot) return(if (is.numeric(p)) round(p, 3) else p)
+  value <- if (is.numeric(p)) format(p, digits = 12, trim = TRUE, decimal.mark = ",") else sub("[.]", ",", p)
+  if (!label) return(value)
+  paste(if (startsWith(value, "<")) "p" else "p =", value)
+}
+
 #' PCA on QC samples for post-scaling quality control
 #'
 #' @param input_data Input data matrix : Features x Samples 
@@ -8282,7 +8292,7 @@ perform_data_scaling <- function(input_data, qc_names, non_normal_prop_BIO,
 #'         - model      : pcaMethods PCA model
 #'         - plot       : ggplot object (final state when user clicked Save)
 #'         - tab_pca    : dataframe of PCA scores with group info
-#'         - stats      : PERMANOVA results (f_value, p_value, r_squared)
+#'         - stats      : PERMANOVA results (f_value, p_value, r_squared, n_permutations)
 #'         - parameters : user-selected GUI parameters
 
 
@@ -8395,10 +8405,11 @@ run_pca_qc <- function(input_data, metadata_table, qc_names, bio_names, data_fol
       
       res <- vegan::adonis2(
         vegan::vegdist(scores_m, method = "euclidean") ~ groups,
-        permutations = 999
+        permutations = 1000
       )
       
-      list(f_value = res$F[1], p_value = res$`Pr(>F)`[1], r_squared = res$R2[1])
+      list(f_value = res$F[1], p_value = res$`Pr(>F)`[1], r_squared = res$R2[1],
+           n_permutations = NROW(attr(res, "F.perm")))
     })
     
     # Plot
@@ -8481,7 +8492,7 @@ run_pca_qc <- function(input_data, metadata_table, qc_names, bio_names, data_fol
           label = paste0(
             "F-value : ", round(stats$f_value,   3), "\n",
             "R2      : ", round(stats$r_squared, 3), "\n",
-            "p-value : ", round(stats$p_value,   3)
+            "p-value : ", format_perm_p(stats$p_value, plot = TRUE)
           ),
           size = 4.5, fill = alpha("white", 0.6)
         )
@@ -8499,6 +8510,7 @@ run_pca_qc <- function(input_data, metadata_table, qc_names, bio_names, data_fol
       params <- list(
         scale         = input$scale,
         center        = input$center,
+        n_permutations = permanova_stats()$n_permutations,
         show_ellipses = input$show_ellipses,
         show_labels   = input$show_labels
       )
@@ -8508,8 +8520,8 @@ run_pca_qc <- function(input_data, metadata_table, qc_names, bio_names, data_fol
       
       saveRDS(res, file.path(data_folder, "2_Processing", "12_Data_Scaling", "PCA_QC_model.rds"))
       write.csv(tab_pca(), file.path(data_folder, "2_Processing", "12_Data_Scaling", "PCA_QC_df.csv"), row.names = TRUE)
-      write_json(params, file.path(param_folder, "2_Processing", "12_Data_Scaling", "PCA_QC_params.json"),
-                 pretty = TRUE, auto_unbox = TRUE)
+      write_json(c(params, list(permanova = permanova_stats())), file.path(param_folder, "2_Processing", "12_Data_Scaling", "PCA_QC_params.json"),
+                 digits = NA, pretty = TRUE, auto_unbox = TRUE)
       
       stopApp(list(
         model      = res,
@@ -9743,6 +9755,13 @@ run_all_hypotheses <- function(metadata_table, pre_scaled_matrix, Final_output, 
       dir.create(file.path(data_folder, "Hypothesis_RDS"), recursive = TRUE)
     }
     
+    pkgs <- intersect(c("xcms","pcaMethods","vegan","FactoMineR","ropls","ranger","ggplot2","ComplexHeatmap"),
+                      loadedNamespaces())
+    Hypothesis_Result$report_info <- list(
+      hypo_name = hypo_data$hypo_name, matrix_choice = hypo_data$matrix_choice,
+      versions = c(list(R = as.character(getRversion())), stats::setNames(
+        lapply(pkgs, function(p) as.character(getNamespaceVersion(p))), pkgs)))
+    
     saveRDS(object = Hypothesis_Result, file = file.path(data_folder, "Hypothesis_RDS",
                                                          paste0(hypo_data$filename_hypo,".rds")),
             compress = "xz")
@@ -10595,10 +10614,8 @@ run_pca_analysis <- function(stats_matrix, metadata_hypo, hypo_name, paths, chos
     fig_exported <- reactiveVal(FALSE)
     export_msg   <- reactiveVal("")
     
-    # PCA — recomputed only when centering changes
-    
+    # Select the number of components using the existing cross-validation.
     pca_result <- reactive({
-      
       res_quality <- pcaMethods::pca(
         matrix_filtered,
         method = if (any(is.na(matrix_filtered))) "rnipals" else "svd",
@@ -10657,10 +10674,11 @@ run_pca_analysis <- function(stats_matrix, metadata_hypo, hypo_name, paths, chos
       
       res <- vegan::adonis2(
         vegan::vegdist(scores_m, method = "euclidean") ~ groups,
-        permutations = 999
+        permutations = 1000
       )
       
-      list(f_value = res$F[1], p_value = res$`Pr(>F)`[1], r_squared = res$R2[1])
+      list(f_value = res$F[1], p_value = res$`Pr(>F)`[1], r_squared = res$R2[1],
+           n_permutations = NROW(attr(res, "F.perm")))
       # R2      : proportion of total variance in dissimilarity explained by the factor.
       # p-value : probability of observing such clustering by chance if groups had no effect.
     })
@@ -10727,7 +10745,7 @@ run_pca_analysis <- function(stats_matrix, metadata_hypo, hypo_name, paths, chos
           label = paste0(
             "F-value : ", round(stats$f_value,   3), "\n",
             "R²      : ", round(stats$r_squared, 3), "\n",
-            "p-value : ", round(stats$p_value,   3)
+            "p-value : ", format_perm_p(stats$p_value, plot = TRUE)
           ),
           size = 4.5, fill = alpha("white", 0.6)
         )
@@ -10790,6 +10808,7 @@ run_pca_analysis <- function(stats_matrix, metadata_hypo, hypo_name, paths, chos
       params <- list(
         pc_x          = as.integer(input$pc_x),
         pc_y          = as.integer(input$pc_y),
+        n_permutations = permanova_stats()$n_permutations,
         show_stats    = input$show_stats,
         show_ellipses = input$show_ellipses,
         show_labels   = input$show_labels
@@ -11572,8 +11591,9 @@ run_oplsda_analysis <- function(stats_matrix, hypo_name, paths, chosen_color, VI
   perm_plot <- ggplot(perm_df, aes(Q2)) +
     geom_histogram(bins = 30, fill = "lightblue", color = "black") +
     geom_vline(xintercept = ref_Q2, color = "red", linewidth = 1.2) +
-    labs(title = paste0("Internal Q2 permutation test — p = ",
-                        round(permutation_pval * 100, 2), " %"),
+    labs(title = paste0("Internal Q2 permutation test — ",
+                        if (isTRUE(permutation_pval < 0.001)) "p < 0.001" else
+                          paste0("p = ", round(permutation_pval * 100, 2), " %")),
          x = "Permuted internal Q2", y = "Count") +
     theme_minimal() +
     theme(plot.title = element_text(hjust = 0.5))
@@ -11621,7 +11641,7 @@ run_oplsda_analysis <- function(stats_matrix, hypo_name, paths, chosen_color, VI
     " ± ", round(boot_results$BA_sd * 100, 1), " %",
     "\n(random chance = ", round(chance_BA * 100, 1), "%)",
     "\n── Q2 permutation test ──",
-    "\np(perm Q2) : ", round(permutation_pval, 3)
+    "\np(perm Q2) : ", format_perm_p(permutation_pval, plot = TRUE)
   )
   
   # ── UI ────────────────────────────────────────────────────────────────────
@@ -12021,8 +12041,9 @@ run_plsda_analysis <- function(stats_matrix, hypo_name, paths, chosen_color, VIP
   perm_plot <- ggplot(perm_df, aes(Q2)) +
     geom_histogram(bins = 30, fill = "lightblue", color = "black") +
     geom_vline(xintercept = ref_Q2, color = "red", linewidth = 1.2) +
-    labs(title = paste0("Internal Q2 permutation test — p = ",
-                        round(permutation_pval * 100, 2), " %"),
+    labs(title = paste0("Internal Q2 permutation test — ",
+                        if (isTRUE(permutation_pval < 0.001)) "p < 0.001" else
+                          paste0("p = ", round(permutation_pval * 100, 2), " %")),
          x = "Permuted internal Q2", y = "Count") +
     theme_minimal() +
     theme(plot.title = element_text(hjust = 0.5))
@@ -12067,7 +12088,7 @@ run_plsda_analysis <- function(stats_matrix, hypo_name, paths, chosen_color, VIP
     " ± ", round(boot_results$BA_sd * 100, 1), " %",
     "\n(random chance = ", round(chance_BA * 100, 1), "%)",
     "\n── Q2 permutation test ──",
-    "\np(perm Q2) : ", round(permutation_pval, 3)
+    "\np(perm Q2) : ", format_perm_p(permutation_pval, plot = TRUE)
   )
   
   # ── UI ────────────────────────────────────────────────────────────────────
@@ -15231,4 +15252,2254 @@ select_and_run_dashboard <- function(folder_path) {
   
   # Run app
   res <- runApp(shinyApp(ui, server), launch.browser = TRUE)
-}  
+}
+
+
+##########################################################################################################
+#####################################    GLOBAL PDF REPORT    ############################################
+##########################################################################################################
+
+# Modèle intégré. Les fichiers de travail sont limités au dossier temporaire.
+# engine = "auto" privilégie XeLaTeX, puis le rendu natif. Aucun logiciel n'est installé.
+# generate_global_report(engine = "r") conserve Shiny et force le rendu sans programme externe.
+# engine = "r" intègre les PDF produits par R et Cairo, y compris les exports multipages.
+# engine = "xelatex" impose la composition vectorielle et le sommaire cliquable.
+# Pour ouvrir une étude existante dans RStudio, charger Modules.R puis appeler generate_global_report().
+# Pour un rendu automatisé, appeler generate_global_report(main_folder, config = list()).
+# config = NULL ouvre Shiny. Une liste (même vide) permet un rendu sans écran.
+generate_global_report <- function(main_folder = NULL,
+                                   data_folder = file.path(main_folder, "Results", "Data"),
+                                   chart_folder = file.path(main_folder, "Results", "Charts"),
+                                   param_folder = file.path(main_folder, "Results", "Parameters"),
+                                   config = NULL, engine = "auto") {
+  
+  if (is.null(main_folder)) {
+    prompt <- "Choisir le dossier de l’étude qui contient Results"
+    main_folder <- if (interactive() && .Platform$OS.type == "windows") {
+      utils::choose.dir(caption = prompt)
+    } else if (interactive() && requireNamespace("rstudioapi", quietly = TRUE) && rstudioapi::isAvailable()) {
+      rstudioapi::selectDirectory(caption = prompt)
+    } else {
+      stop("Indiquer le dossier de l’étude avec generate_global_report(main_folder).")
+    }
+    if (!length(main_folder) || is.na(main_folder) || !nzchar(main_folder)) return(invisible(NULL))
+  }
+  
+  deps <- c("ggplot2", "jsonlite", if (is.null(config)) "shiny")
+  absent <- deps[!vapply(deps, requireNamespace, logical(1), quietly = TRUE)]
+  if (length(absent)) stop("Packages manquants : ", paste(absent, collapse = ", "))
+  if (!is.null(config) && !is.list(config)) stop("config doit être une liste.")
+  if (!is.null(config$engine)) engine <- config$engine
+  engine <- match.arg(engine, c("auto","xelatex","r"))
+  xe <- if (engine == "r") "" else unname(Sys.which("xelatex"))
+  if (engine == "xelatex" && !nzchar(xe)) stop("XeLaTeX introuvable. Le mode auto permet le rendu avec R.")
+  converter <- if (engine == "auto") unname(Sys.which("pdftocairo")) else ""
+  if (!requireNamespace("png", quietly = TRUE)) converter <- ""
+  mode <- if (nzchar(xe)) "XeLaTeX · PDF vectoriels et sommaire cliquable" else
+    "R · intégration directe des PDF de R et Cairo, sommaire cliquable"
+  path <- function(x) normalizePath(x, winslash = "/", mustWork = FALSE)
+  roots <- lapply(list(data = data_folder, charts = chart_folder, params = param_folder), path)
+  dest <- file.path(path(main_folder), "Results")
+  scratch <- tempfile("lcms_")
+  if (!dir.create(scratch)) stop("Impossible de créer le répertoire temporaire.")
+  on.exit(unlink(scratch, recursive = TRUE), add = TRUE)
+  
+  # Les noms des dossiers statistiques sont les noms des RDS, sans extension.
+  rds <- list.files(file.path(roots$data, "Hypothesis_RDS"), "\\.rds$", full.names = TRUE, ignore.case = TRUE)
+  names(rds) <- tools::file_path_sans_ext(basename(rds))
+  if (anyDuplicated(names(rds))) stop("Deux RDS portent le même nom d’hypothèse.")
+  files <- function(root, pattern) list.files(root, pattern, recursive = TRUE, ignore.case = TRUE)
+  pdfs <- files(roots$charts, "\\.pdf$")
+  # Filtrer les figures avant la sélection Shiny et le rendu, sans toucher aux exports.
+  pdfs <- pdfs[!grepl("^2_Processing/05_Missing_Value_Filter/Missing_value_chart[.]pdf$",pdfs,ignore.case=TRUE)]
+  pdfs <- pdfs[!grepl("^5_Supervised_analyses/[^/]+/VIP_boxplots?/",pdfs,ignore.case=TRUE)]
+  folders <- c("1_Pre-processing", "2_Processing", "3_Annotation",
+               "4_Unsupervised_analyses", "5_Supervised_analyses")
+  pdfs <- pdfs[sub("/.*", "", pdfs) %in% folders]
+  in_scope <- function(x, h) {
+    parts <- strsplit(x, "/", fixed = TRUE)
+    vapply(parts, function(p) p[1] %in% folders[1:3] ||
+             (p[1] %in% folders[4:5] && p[2] %in% h), logical(1))
+  }
+  present <- unique(sub("/.*", "", c(pdfs, files(roots$data, "\\.(csv|rds|mgf)$"),
+                                     files(roots$params, "\\.json$"))))
+  sections <- c("Synthèse exécutive" = "overview", "Prétraitement" = "pre",
+                "Traitement et qualité" = "qc", "Annotation" = "ann",
+                "Résultats par hypothèse" = "stats", "Comparaison des hypothèses" = "compare")
+  sections <- sections[c(TRUE, folders[1:3] %in% present, length(rds) > 0, length(rds) > 1)]
+  if (length(sections) == 1L) stop("Aucun résultat exploitable dans les répertoires indiqués.")
+  all_h <- names(rds)
+  defaults <- list(engine = engine, title = "Profil métabolomique", study = basename(path(main_folder)),
+                   author = "", lab = "", date = format(Sys.Date(), "%d/%m/%Y"), description = "",
+                   logo = "", filename = "Rapport_global.pdf", hypotheses = all_h,
+                   sections = unname(sections), figures = pdfs, n = 10L, comments = TRUE,
+                   details = TRUE, summaries = TRUE, annex = FALSE, counts = TRUE,
+                   flow = TRUE, coverage = TRUE, fallback = TRUE, raw = "auto")
+  
+  if (is.null(config)) {
+    # Shiny est chargé localement, sans attacher le package à la session de l'étude.
+    ui <- local({
+      tag <- shiny::tags
+      txt <- function(id, label) shiny::textInput(id, label, defaults[[id]], width = "100%")
+      flag <- function(id, label) shiny::checkboxInput(id, label, defaults[[id]], width = "100%")
+      shiny::fluidPage(
+        tag$head(tag$style(shiny::HTML("
+          body {background:#f4f6f9;color:#1a2c42;font:15px/1.45 'Segoe UI',Arial,sans-serif}
+          .report {max-width:1120px;margin:32px auto;padding:0 12px}
+          .report h2 {font-weight:650;margin:6px 0 24px}
+          .report h4 {font-weight:600;margin:0 0 20px}
+          .sheet {background:white;border:1px solid #dfe6ee;border-radius:12px;padding:24px;margin-bottom:16px}
+          .btn-primary {background:#2469c6;border-color:#2469c6}
+          .report .btn {padding:8px 14px;margin:4px 6px 2px 0}
+          .kicker {letter-spacing:2px;color:#2163b6;font-size:12px;font-weight:bold}
+          .report .form-control {border:1px solid #cbd6e2;box-shadow:none}
+          .scroll {overflow:auto;max-height:215px;overflow-wrap:anywhere}
+          .scroll .checkbox label {font-size:14px}
+          .report .shiny-input-container {width:100%}
+          input[type=checkbox]{accent-color:#2469c6}
+        "))),
+        tag$div(class = "report", tag$div(class = "kicker", "MÉTABOLOMIQUE   /   LC-MS/MS"),
+                tag$h2("Préparer le rapport PDF"),
+                tag$p(style = "margin:-12px 0 22px;color:#425b72", mode),
+                shiny::fluidRow(shiny::column(5,
+                                              tag$div(class = "sheet", tag$h4("Identification"),
+                                                      txt("title","Titre du rapport"), txt("study","Étude"),
+                                                      txt("author","Auteur"), txt("lab","Laboratoire ou institution"),
+                                                      txt("date","Date (jj/mm/aaaa)"),
+                                                      shiny::textAreaInput("description","Présentation succincte", rows = 3, width = "100%"),
+                                                      shiny::fileInput("logo","Logo facultatif", accept = c(".png",".jpg",".jpeg",".pdf"),
+                                                                       buttonLabel = "Parcourir", placeholder = "PNG, JPEG ou PDF"),
+                                                      txt("filename","Fichier PDF dans Results")),
+                                              tag$div(class = "sheet", tag$h4("Présentation"),
+                                                      shiny::numericInput("n","Variables par tableau", 10, min = 1, step = 1),
+                                                      flag("comments","Commentaires chiffrés"),
+                                                      flag("details","Paramètres méthodologiques détaillés"),
+                                                      flag("summaries","Tableaux de synthèse"),
+                                                      flag("annex","Annexes et traçabilité"))),
+                                shiny::column(7,
+                                              tag$div(class = "sheet", tag$h4("Contenu du rapport"),
+                                                      shiny::actionButton("all","Tout sélectionner"),
+                                                      shiny::actionButton("none","Tout désélectionner"), tag$hr(),
+                                                      shiny::checkboxGroupInput("sections","Sections", sections, selected = defaults$sections),
+                                                      if (!length(rds)) tag$p("Aucune hypothèse au format .rds dans Results/Data/Hypothesis_RDS."),
+                                                      if (length(rds)) tag$div(class = "scroll",
+                                                                               shiny::checkboxGroupInput("hypotheses","Hypothèses", all_h, selected = all_h)),
+                                                      if (all(file.exists(file.path(roots$data, folders[1], paste0("raw_intensity_matrix_", c("XCMS","EB"),".csv")))))
+                                                        shiny::selectInput("raw","Deux matrices initiales présentes. Choisir la référence.",
+                                                                           c("Ne pas en déduire la référence" = "auto","XCMS","EB")),
+                                                      tag$hr(), flag("counts","Dénombrements descriptifs sur les exports"),
+                                                      shiny::conditionalPanel("input.counts",
+                                                                              flag("flow","Évolution du nombre de features"),
+                                                                              flag("coverage","Couverture des annotations")),
+                                                      flag("fallback","Utiliser la figure du RDS si le PDF ne peut pas être intégré")),
+                                              tag$div(class = "sheet", tag$h4("Figures originales"),
+                                                      tag$div(class = "scroll",
+                                                              shiny::checkboxGroupInput("figures",NULL, pdfs[in_scope(pdfs, all_h)],
+                                                                                        selected = pdfs[in_scope(pdfs, all_h)])),
+                                                      if (!length(pdfs)) tag$p("Aucun PDF exporté dans Charts.")),
+                                              shiny::actionButton("go","Générer le rapport",class = "btn-primary"),
+                                              shiny::actionButton("cancel","Annuler")))))
+    })
+    server <- function(input, output, session) {
+      # Une fermeture de fenêtre annule le rendu. Un bouton transmet sa décision une seule fois.
+      unregister_close <- session$onSessionEnded(function() shiny::stopApp(NULL))
+      finish <- function(value) {
+        unregister_close()
+        shiny::stopApp(value)
+      }
+      shown <- shiny::reactive(pdfs[in_scope(pdfs, input$hypotheses)])
+      last <- pdfs[in_scope(pdfs, all_h)]
+      shiny::observeEvent(input$hypotheses, {
+        now <- shown()
+        shiny::updateCheckboxGroupInput(session, "figures", choices = now,
+                                        selected = intersect(now, union(input$figures, setdiff(now, last))))
+        last <<- now
+      }, ignoreNULL = FALSE, ignoreInit = TRUE)
+      toggle <- function(on) {
+        for (k in c("sections","hypotheses","figures"))
+          shiny::updateCheckboxGroupInput(session, k, selected = if (on) defaults[[k]] else character())
+        for (k in names(defaults)[vapply(defaults, is.logical, logical(1))])
+          shiny::updateCheckboxInput(session, k, value = on)
+      }
+      shiny::observeEvent(input$all, toggle(TRUE))
+      shiny::observeEvent(input$none, toggle(FALSE))
+      shiny::observeEvent(input$cancel, finish(NULL))
+      shiny::observeEvent(input$go, {
+        x <- shiny::reactiveValuesToList(input)
+        if (!length(x$sections) && !isTRUE(x$annex))
+          return(shiny::showNotification("Sélectionnez une section ou les annexes.", type = "error"))
+        if (!isTRUE(is.finite(x$n) && x$n >= 1) || is.na(as.Date(x$date,"%d/%m/%Y")) ||
+            !nzchar(trimws(x$title)) || !nzchar(trimws(x$study)) || !nzchar(trimws(x$filename)))
+          return(shiny::showNotification("Vérifiez le titre, l’étude, la date, le fichier et le nombre de variables.", type = "error"))
+        if (!length(x$hypotheses) && any(x$sections %in% c("stats","compare")))
+          return(shiny::showNotification("Choisissez une hypothèse ou décochez les résultats statistiques.", type = "error"))
+        x$date <- format(as.Date(x$date,"%d/%m/%Y"), "%d/%m/%Y")
+        if (is.null(x$logo)) x$logo <- "" else {
+          local_logo <- file.path(scratch, paste0("upload.", tools::file_ext(x$logo$name)))
+          if (file.copy(x$logo$datapath, local_logo)) x$logo <- local_logo else x$logo <- ""
+        }
+        for (k in c("sections","hypotheses","figures")) x[[k]] <- as.character(x[[k]])
+        finish(x[intersect(names(x), names(defaults))])
+      })
+    }
+    config <- shiny::runApp(shiny::shinyApp(ui,server), launch.browser = getOption("shiny.launch.browser", interactive()))
+    if (is.null(config)) return(invisible(NULL))
+  }
+  
+  bad <- setdiff(names(config), names(defaults))
+  if (length(bad)) stop("Option inconnue : ",paste(bad,collapse=", "))
+  cfg <- utils::modifyList(defaults, config[!vapply(config,is.null,logical(1))])
+  if (!all(vapply(cfg[vapply(defaults,is.logical,logical(1))],
+                  function(x) is.logical(x) && length(x)==1L && !is.na(x), logical(1))))
+    stop("Les options d’affichage doivent être TRUE ou FALSE.")
+  if (any(!cfg$hypotheses %in% names(rds))) stop("Un fichier RDS sélectionné est introuvable.")
+  if (length(cfg$n) != 1L || !is.finite(cfg$n) || cfg$n < 1) stop("Nombre de variables invalide.")
+  cfg$n <- as.integer(cfg$n)
+  cfg$hypotheses <- unique(cfg$hypotheses)
+  cfg$figures <- intersect(cfg$figures, pdfs[in_scope(pdfs, cfg$hypotheses)])
+  cfg$sections <- intersect(cfg$sections, unname(sections))
+  if (length(cfg$hypotheses) < 2L || !isTRUE(cfg$summaries)) cfg$sections <- setdiff(cfg$sections, "compare")
+  paths <- c("pre","qc","ann","stats","stats")
+  cfg$figures <- cfg$figures[paths[match(sub("/.*", "", cfg$figures),folders)] %in% cfg$sections]
+  if (!length(cfg$sections) && !isTRUE(cfg$annex)) stop("Aucune section disponible dans la sélection.")
+  cfg$flow <- isTRUE(cfg$counts) && isTRUE(cfg$flow)
+  cfg$coverage <- isTRUE(cfg$counts) && isTRUE(cfg$coverage)
+  ext <- tolower(tools::file_ext(cfg$logo))
+  if (nzchar(cfg$logo)) {
+    if (!ext %in% c("png","jpg","jpeg","pdf") || !file.copy(cfg$logo, file.path(scratch,paste0("logo.",ext))))
+      stop("Logo illisible. Utiliser un fichier PNG, JPEG ou PDF.")
+    cfg$logo <- paste0("logo.",ext)
+  }
+  stem <- trimws(sub("\\.pdf$", "", cfg$filename, ignore.case = TRUE))
+  if (!nzchar(stem) || grepl('[[:cntrl:]<>:"/\\\\|?*]',stem) ||
+      grepl("^(CON|AUX|PRN|NUL|COM[1-9]|LPT[1-9])($|\\.)",toupper(stem)))
+    stop("Choisir un nom de PDF simple sans chemin ni caractère réservé.")
+  if (!dir.exists(dest) && !dir.create(dest,recursive = TRUE)) stop("Création de Results impossible.")
+  output <- file.path(dest, paste0(stem, ".pdf"))
+  i <- 1L
+  while (file.exists(output)) {
+    i <- i + 1L
+    output <- file.path(dest, paste0(stem,"_",i,".pdf"))
+  }
+  
+  spec <- list(cfg = cfg, roots = roots, rds = rds[cfg$hypotheses], pdfs = pdfs, folders = folders)
+  old <- setwd(scratch)
+  on.exit(setwd(old),add=TRUE,after=FALSE)
+  # Interdire notamment les téléchargements automatiques à la volée de MiKTeX.
+  compile <- function(file) {
+    log <- suppressWarnings(system2(xe,c(safe_flags,"-interaction=nonstopmode","-halt-on-error",file),
+                                    stdout=TRUE,stderr=TRUE))
+    if (!is.null(attr(log,"status")) && attr(log,"status")!=0L)
+      stop("Échec de la compilation de ",file,". ", paste(utils::tail(log,14),collapse="\n"))
+    log
+  }
+  pages_pdf <- function(files) {
+    stopifnot(all(grepl("^[A-Za-z0-9]+[.]pdf$",files)))
+    writeLines(c("\\documentclass{article}","\\begin{document}",
+                 sprintf('\\count200=\\XeTeXpdfpagecount "%s"\\relax\\typeout{NBP=\\the\\count200}',files),
+                 "\\end{document}"),"pages.tex")
+    info <- grep("^NBP=",compile("pages.tex"),value=TRUE)
+    stopifnot(length(info)==length(files))
+    as.integer(sub("^NBP=","",info))
+  }
+  header <- r"----(\documentclass[11pt,a4paper]{article}
+\usepackage{fontspec}
+\usepackage[left=21mm,right=21mm,top=23mm,bottom=22mm,headheight=16pt,headsep=8mm]{geometry}
+\usepackage{graphicx,xcolor,booktabs,longtable,array,fancyhdr,needspace,titlesec,pdflscape}
+\IfFontExistsTF{Segoe UI}{\setsansfont{Segoe UI}}{\IfFontExistsTF{Noto Sans}{\setsansfont{Noto Sans}}{\setsansfont{Latin Modern Sans}}}
+\renewcommand{\familydefault}{\sfdefault}
+\definecolor{ink}{HTML}{1A2C42}
+\definecolor{bluex}{HTML}{2C7BE5}
+\definecolor{deep}{HTML}{205DA9}
+\definecolor{soft}{HTML}{F4F6F9}
+\definecolor{muted}{HTML}{50677F}
+\definecolor{linecol}{HTML}{CDDAEA}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\setlength{\emergencystretch}{3em}
+\setlength{\LTpre}{4pt}
+\setlength{\LTpost}{7pt}
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.27}
+\renewcommand{\contentsname}{Sommaire}
+\setcounter{tocdepth}{2}
+\titleformat{\section}{\raggedright\color{ink}\fontsize{21}{26}\selectfont\bfseries}{\color{bluex}\thesection}{12pt}{}
+\titleformat{\subsection}{\color{ink}\large\bfseries}{\color{deep}\thesubsection}{9pt}{}
+\titlespacing*{\section}{0pt}{4pt}{12pt}
+\titlespacing*{\subsection}{0pt}{14pt}{4pt}
+\newcommand{\eyebrow}[1]{{\fontsize{9}{11}\selectfont\bfseries\color{deep}#1\par}}
+\newcommand{\hero}[1]{{\fontsize{25}{31}\selectfont\bfseries\color{ink}#1\par}}
+\newcommand{\ruleblue}{\noindent{\color{bluex}\rule{28mm}{2.4pt}}\par}
+\newcommand{\minor}[1]{\par\needspace{4\baselineskip}\vspace{4pt}{\bfseries\color{deep}#1\par}}
+\newcommand{\hint}[1]{{\small\color{muted}#1\par}}
+\newcommand{\itemstat}[3]{\colorbox{soft}{\begin{minipage}[c][#1][c]{\dimexpr\linewidth-2\fboxsep\relax}\raggedright{\fontsize{17}{21}\selectfont\bfseries\color{ink}#2\par}\vspace{1mm}{\fontsize{9}{11}\selectfont\color{muted}#3\par}\end{minipage}}}
+\newcommand{\figtext}[1]{\refstepcounter{figure}{\footnotesize\color{muted}\textbf{\color{deep}Figure \thefigure}\hspace{7pt}#1\par}}
+\fancyhf{}
+\renewcommand{\headrulewidth}{0.3pt}
+\fancyhead[R]{\footnotesize\color{deep}\bfseries LC-MS/MS}
+\fancyfoot[L]{\footnotesize\color{muted}Métabolomique non ciblée}
+\fancyfoot[R]{\small\bfseries\color{deep}\thepage}
+\raggedbottom
+\usepackage[hidelinks]{hyperref}
+\pagestyle{fancy}
+\AddToHook{cmd/tableofcontents/before}{\begingroup\small\setlength{\parskip}{1pt}}
+\AddToHook{cmd/tableofcontents/after}{\endgroup}
+\begin{document}
+)----"
+  cairo <- capabilities("cairo")
+  clean <- function(s) {
+    s <- trimws(gsub("[[:space:]]+"," ",as.character(s)))
+    if (!cairo) s <- iconv(s,to="latin1",sub="?")
+    s
+  }
+  # Mesurer le texte sur le périphérique de sortie, y compris les identifiants sans espaces.
+  wrap <- function(s,w,size,bold=FALSE) {
+    s <- clean(s)
+    width <- function(x) 25.4*graphics::strwidth(x,"inches",cex=size/10,font=if (bold) 2 else 1)
+    out <- character()
+    while (nchar(s)>1L && width(s)>w) {
+      lo <- 1L; hi <- nchar(s)
+      while (lo+1L<hi) {
+        mid <- (lo+hi)%/%2L
+        if (width(substr(s,1L,mid))<=w) lo <- mid else hi <- mid
+      }
+      sep <- max(gregexpr(" ",substr(s,1L,lo),fixed=TRUE)[[1]])
+      k <- if (sep>=lo/2) sep else lo
+      out <- c(out,trimws(substr(s,1L,k)))
+      s <- trimws(substring(s,k+1L))
+    }
+    c(out,s)
+  }
+  render_body <- function(spec, native) {
+    # Données du rapport. Les écritures ont toutes lieu dans le répertoire temporaire.
+    
+    opt <- spec$cfg
+    D <- spec$roots$data
+    P <- spec$roots$params
+    C <- spec$roots$charts
+    dirs <- spec$folders
+    head <- utils::head
+    setNames <- stats::setNames
+    has <- function(k) k %in% opt$sections
+    ok <- function(x) length(x) > 0L && any(!is.na(x) & nzchar(trimws(as.character(x))))
+    `%or%` <- function(x,y) if (length(x)) x else y
+    nrow1 <- function(x) is.data.frame(x) && nrow(x) > 0L
+    valid <- function(x) !is.na(x) & nzchar(trimws(x)) & trimws(x) != "NA"
+    one <- function(x) if (ok(x)) x[[1]] else NA
+    present <- function(x) Filter(ok, x)
+    notes <- character()
+    note <- function(...) {
+      notes <<- unique(c(notes, paste0(...)))
+      invisible(NULL)
+    }
+    attempt <- function(expr, what) tryCatch(suppressWarnings(expr), error = function(e) {
+      note("Lecture impossible pour ", what, ".")
+      NULL
+    })
+    read_tab <- function(f, n = -1L, columns = NULL) {
+      if (!file.exists(f)) return(NULL)
+      attempt({
+        args <- list(file = f, check.names = FALSE, stringsAsFactors = FALSE, comment.char = "",
+                     row.names = NULL, na.strings = c("", "NA"), fileEncoding = "UTF-8-BOM")
+        header <- names(do.call(utils::read.csv, c(args, list(nrows = 0))))
+        keep <- if (is.null(columns)) rep(TRUE,length(header)) else
+          if (is.numeric(columns)) seq_along(header) %in% columns else header %in% columns
+        # Toutes les colonnes d'identifiants restent textuelles, y compris les ID EB.
+        if (any(keep)) do.call(utils::read.csv, c(args, list(nrows = n,
+                                                             colClasses = ifelse(keep,"character","NULL"))))
+      }, basename(f))
+    }
+    ids <- function(f, col = 1L) {
+      x <- read_tab(f, columns = col)
+      if (is.null(x)) return(NULL)
+      if (is.numeric(col) && !names(x)[1] %in% c("", "feature_id")) {
+        note("Colonne d’identifiants natifs non reconnue dans ",basename(f),". Matrice écartée.")
+        return(NULL)
+      }
+      v <- x[[1L]]
+      if (any(!valid(v)) || anyDuplicated(v))
+        note("Identifiants absents ou répétés dans ", basename(f), ". Les identifiants valides sont dédoublonnés.")
+      unique(v[valid(v)])
+    }
+    read_j <- function(f) {
+      if (!file.exists(f)) return(NULL)
+      z <- attempt(jsonlite::read_json(f, simplifyVector = TRUE), basename(f))
+      if (is.list(z)) z else if (length(z)) list(valeur = z)
+    }
+    pdfs <- opt$figures
+    json_files <- list.files(P, "\\.json$", recursive = TRUE, ignore.case = TRUE)
+    related <- function(paths, k, h = NULL) {
+      prefix <- if (is.null(h)) dirs[k] else paste(dirs[k], h, sep = "/")
+      paths[Reduce("|", lapply(prefix, function(p) startsWith(paths,paste0(p,"/"))))]
+    }
+    params_for <- function(files) setNames(lapply(files, function(x) read_j(file.path(P,x))),files)
+    methods <- params_for(related(json_files, 1:3))
+    get_j <- function(name) {
+      idx <- which(basename(names(methods)) == name)
+      if (length(idx) == 1) methods[[idx]]
+    }
+    # Les fichiers exportés ont les features en lignes. L'index rowid n'est pas leur identifiant.
+    pre <- file.path(D,dirs[1])
+    proc <- file.path(D,dirs[2])
+    ann <- file.path(D,dirs[3])
+    raw <- c(XCMS = "raw_intensity_matrix_XCMS.csv", EB = "raw_intensity_matrix_EB.csv")
+    raw <- raw[file.exists(file.path(pre,raw))]
+    if (opt$raw != "auto") raw <- raw[names(raw) == opt$raw]
+    if (length(raw)>1L) note("Deux matrices initiales présentes. Sélectionnez XCMS ou EB pour définir la référence.")
+    method <- if (length(raw)==1L) switch(names(raw), EB = "GNPS2 Everything Bagel", XCMS = "XCMS") else NULL
+    stages <- c("Matrice initiale" = if (length(raw)==1L) file.path(pre,unname(raw)) else NA_character_,
+                "Temps de rétention" = file.path(proc,"02_RT_filter/output_step1_RT_window.csv"),
+                "Blancs" = file.path(proc,"03_Blank-based_filter/blank_filtered_data.csv"),
+                "Valeurs manquantes" = file.path(proc,"05_Missing_Value_Filter/output_step1_x_missval_exclusion.csv"),
+                "CV permissif" = file.path(proc,"07_Permissive_CV/output_step1_permissive_CV_criteria.csv"),
+                "CV strict" = file.path(proc,"10_Strict_CV/output_step1_strict_CV_criteria.csv"),
+                "Matrice finale" = file.path(proc,"12_Data_Scaling/Final_output.csv"))
+    sets <- if (opt$counts) lapply(stages, ids) else list()
+    initial <- sets[["Matrice initiale"]]
+    final <- sets[["Matrice finale"]]
+    n_id <- function(v) if (!is.null(v)) length(v) else NA_integer_
+    ids_ok <- Filter(Negate(is.null), sets)
+    flow <- data.frame(step = names(ids_ok) %or% character(), n = unname(lengths(ids_ok)),
+                       removed = rep(NA_integer_,length(ids_ok)), pct = rep(NA_real_,length(ids_ok)))
+    for (i in seq_along(ids_ok)) {
+      a <- ids_ok[[i]]
+      if (length(initial) && all(a %in% initial)) flow$pct[i] <- 100*length(a)/length(initial)
+      if (i > 1) {
+        b <- ids_ok[[i-1]]
+        if (all(a %in% b)) flow$removed[i] <- length(setdiff(b,a)) else
+          note("Identifiants inattendus entre « ",names(ids_ok)[i-1]," » et « ",names(ids_ok)[i],
+               " ». La différence est omise.")
+      }
+    }
+    blank <- get_j("blank_filtering_params.json")
+    rt <- get_j("RT_window_Param.json")
+    miss <- get_j("Missing_values_params.json")
+    cv1 <- get_j("Permissive_CV_params.json")
+    cv2 <- get_j("Strict_CV_params.json")
+    drift <- get_j("tGAM_param.json")
+    fr <- function(x) {
+      if (!is.character(x)) return(x)
+      values <- c("PQN (Probabilistic Quotient Normalization)"="PQN, quotient probabiliste",
+                  "BRDG (Bridge Normalization)"="BRDG, échantillon de liaison", "Pareto Scaling"="Pareto",
+                  "Robust Scaling"="Échelle robuste", "Auto-Scaling"="Centrage et réduction",
+                  "General"="Global","Specific"="Par groupe","euclidean"="Euclidienne","Not testable"="Non testable",
+                  "Probability estimation"="Estimation des probabilités","insufficient_qc"="QC insuffisants")
+      match <- x %in% names(values)
+      x[match] <- unname(values[x[match]])
+      x
+    }
+    norm <- fr(get_j("Normalization_parameters.json")$method)
+    scale_method <- fr(get_j("Scaling_params.json")$method)
+    outfiles <- list.files(file.path(proc,"04_Sample_Outlier_Exclusion"), "^outliers_excluded\\.csv$",
+                           full.names = TRUE, recursive = TRUE)
+    excluded <- Filter(Negate(is.null), setNames(lapply(outfiles, read_tab, columns = "Sample"),outfiles))
+    out_count <- function(files) if (opt$counts && length(files))
+      length(unique(unlist(lapply(files,function(x) x$Sample[valid(x$Sample)]),use.names = FALSE)))
+    n_out <- out_count(excluded)
+    qc <- read_tab(file.path(proc,"12_Data_Scaling/PCA_QC_df.csv"),columns=c("Group","Sample"))
+    qc_perm <- get_j("PCA_QC_params.json")$permanova
+    group_size <- function(x) {
+      if (!opt$counts || !nrow1(x) || !all(c("Group","Sample") %in% names(x))) return(NULL)
+      s <- unique(x[valid(x$Sample) & valid(x$Group),c("Sample","Group"),drop=FALSE])
+      if (!nrow(s)) return(NULL)
+      t <- table(s$Group)
+      setNames(as.integer(t),names(t))
+    }
+    qc_counts <- group_size(qc)
+    
+    # Une contribution par source et par ID. Les matrices « complete » et « annotated »
+    # contiennent des noms d'affichage en première colonne, et un vrai champ feature_id.
+    src <- c(In_house_name = "Bibliothèque interne", GNPS_name = "GNPS2",
+             Compound_Discoverer_name = "Compound Discoverer")
+    a0 <- read_tab(file.path(ann,"Annotation_summary_table.csv"),
+                   columns = c("feature_id",names(src),"Only_annot_unique_name"))
+    ac <- ids(file.path(ann,"Final_output_annotated_complete.csv"),"feature_id")
+    aa <- ids(file.path(ann,"Final_output_annotated.csv"),"feature_id")
+    if (opt$counts && is.null(final) && !is.null(ac)) {
+      final <- ac
+      note("La matrice complète annotée fournit la référence finale, faute de Final_output.csv.")
+    }
+    if (!is.null(ac) && !is.null(final) && !setequal(final,ac))
+      note("Les deux matrices finales ont des identifiants différents. Final_output.csv fait référence.")
+    by_source <- list()
+    hit <- multi <- NULL
+    a <- NULL
+    if ("feature_id" %in% names(a0) && length(final)) {
+      a <- a0[a0$feature_id %in% final,,drop = FALSE]
+      keys <- intersect(names(src),names(a))
+      for (k in keys) by_source[[src[[k]]]] <- unique(a$feature_id[valid(a[[k]])])
+      if (length(keys)) {
+        hit <- unique(as.character(unlist(by_source,use.names = FALSE)))
+        if (length(keys)>1) {
+          repeated <- unlist(by_source,use.names = FALSE)
+          multi <- unique(repeated[duplicated(repeated)]) %or% character()
+        }
+        if (!is.null(aa) && !setequal(hit,intersect(aa,final)))
+          note("Écart avec la sous-matrice annotée. Les colonnes par source servent au décompte.")
+      } else if ("Only_annot_unique_name" %in% names(a))
+        hit <- unique(a$feature_id[valid(a$Only_annot_unique_name)])
+      if (length(setdiff(final,a$feature_id))) {
+        note("La table d’annotation ne couvre pas tous les identifiants finaux. Les dénombrements sont omis.")
+        hit <- multi <- NULL
+        by_source <- list()
+      }
+    }
+    if (is.null(hit) && is.null(a) && !is.null(aa) && length(final) && all(aa %in% final))
+      hit <- intersect(aa,final)
+    if (is.null(final) && !is.null(a0) && opt$counts)
+      note("Sans identifiants finaux, aucun taux d’annotation ne peut être établi.")
+    coverage <- if (!is.null(hit) && length(final)) 100*length(hit)/length(final)
+    if (is.null(a) && !opt$counts && !is.null(a0)) {
+      ref <- ids(stages[["Matrice finale"]]) %or% ac
+      a <- a0[a0$feature_id %in% ref,, drop = FALSE]
+    }
+    # Les chemins issus de l'étude ne sont jamais exécutés ou envoyés à TeX.
+    figs <- list()
+    external <- character()
+    # Le mode R importe les PDF de R/Cairo sous forme vectorielle. Les autres
+    # formats passent par le convertisseur local uniquement s'il est disponible.
+    read_panels <- function(file,standard=FALSE) {
+      if (!is.null(book)) tryCatch(suppressWarnings(book$import(file,standard)),error=function(e) NULL)
+    }
+    if (native && nzchar(opt$logo) && grepl("[.]pdf$",opt$logo)) {
+      panel <- read_panels(opt$logo)
+      if (length(panel)) {
+        opt$logo_panel <- panel[[1L]]
+        opt$logo <- ""
+      } else {
+        img <- if (nzchar(converter)) convert_pdf(opt$logo)
+        opt$logo <- if (length(img)) img[1L] else ""
+        if (!nzchar(opt$logo)) message("Logo PDF incompatible. Utiliser un logo PNG ou JPEG.")
+      }
+    }
+    for (i in seq_along(pdfs)) {
+      f <- pdfs[i]
+      file <- sprintf("original%05d.pdf",i)
+      if (!file.copy(file.path(C,f),file,overwrite=TRUE)) {
+        note("Figure indisponible : ",f)
+      } else if (native) {
+        panels <- read_panels(file,startsWith(basename(f),"Standard_"))
+        if (length(panels)) {
+          figs[[f]] <- list(panels=panels,pages=length(panels))
+        } else {
+          imgs <- if (nzchar(converter)) convert_pdf(file)
+          if (length(imgs)) figs[[f]] <- list(file=imgs,pages=length(imgs)) else external <- c(external,f)
+        }
+      } else figs[[f]] <- list(file=file)
+    }
+    if (native && length(pdfs)) {
+      n <- sum(vapply(figs,function(z) length(z$panels)>0L,logical(1)))
+      message(n," PDF intégrés directement sur ",length(pdfs)," sélectionnés",
+              if (length(figs)>n) paste0(", ",length(figs)-n," intégrés sous forme d’images"),".")
+    }
+    if (!native && length(figs)) {
+      counts <- pages_pdf(vapply(figs,function(f) f$file,""))
+      for (i in seq_along(figs)) {
+        if (is.na(counts[i]) || counts[i]<1L) note("Figure indisponible : ",names(figs)[i])
+        figs[[i]]$pages <- counts[i]
+      }
+      figs <- figs[!is.na(counts) & counts>0L]
+    }
+    # Repli sur les objets conservés si aucun PDF de cette famille ne peut être intégré.
+    save_plots <- function(r,h) {
+      if (!opt$fallback || !has("stats")) return(invisible(NULL))
+      draw <- function(obj, type, width, height, basename = "Figure", pattern = NULL) {
+        if (is.null(obj)) return()
+        subdir <- if (type %in% c("PCA","HCPC","Heatmap")) dirs[4] else dirs[5]
+        prefix <- paste0(subdir,"/",h,"/",type,"/")
+        existing <- spec$pdfs[startsWith(spec$pdfs,prefix)]
+        if (type %in% c("PLS-DA","OPLS-DA"))
+          existing <- existing[!grepl("_Permutation_",existing,fixed = TRUE)]
+        if (!is.null(pattern)) existing <- existing[grepl(pattern,existing,fixed = TRUE)]
+        # Respecter les figures décochées dans Shiny, même si le RDS contient un graphique.
+        if (length(existing) && (any(existing %in% names(figs)) || !any(existing %in% pdfs))) return()
+        relative <- paste0(prefix, basename, " (RDS).pdf")
+        local <- sprintf("objet%05d.%s",length(figs)+1,if (native) "png" else "pdf")
+        attempt({
+          if (inherits(obj,c("Heatmap","HeatmapList"))) {
+            if (!isTRUE(obj@layout$initialized)) {
+              note("Carte de chaleur non préparée pour ",h,". Aucun regroupement relancé.")
+              return(invisible(NULL))
+            }
+            # Dimensions de l'export ComplexHeatmap de Modules.R.
+            hm <- if (inherits(obj,"HeatmapList")) obj@ht_list[[1]] else obj
+            m <- hm@matrix
+            width <- min(30,max(10,.35*ncol(m)+4))
+            height <- min(30,max(8,.25*nrow(m)+4))
+            if (native) grDevices::png(local,width=width,height=height,units="in",res=120)
+            else grDevices::pdf(local,width=width,height=height)
+            tryCatch(ComplexHeatmap::draw(obj),finally = grDevices::dev.off())
+          } else ggplot2::ggsave(local,plot=obj,width=width,height=height,bg="white",dpi=140,
+                                 device=if (native) grDevices::png else grDevices::pdf)
+          figs[[relative]] <<- list(file=local,pages=1L)
+        },relative)
+      }
+      draw(r$PCA$plot,"PCA",10,10)
+      draw(r$HCPC$plot,"HCPC",21,7)
+      draw(r$HEATMAP$plot,"Heatmap",10,8)
+      draw(r$PLSDA$plot,"PLS-DA",13,13)
+      draw(r$OPLSDA$plot,"OPLS-DA",13,13)
+      draw(r$VIP_plot$plot,"VIP_plots",14,10)
+      for (key in names(r$VIP_heatmap)) draw(r$VIP_heatmap[[key]]$plot,"VIP_heatmap",10,8,key,key)
+      for (key in c("global_univariate","exploratory"))
+        draw(r$VOLCANO[[key]]$plot,"Volcano_Plot",10,10,key,key)
+    }
+    # Une hypothèse à la fois. Ne pas conserver les modèles, forêts ou matrices en mémoire.
+    extract <- function(h) {
+      r <- attempt(readRDS(spec$rds[[h]]),paste0(h,".rds"))
+      if (!is.list(r) || !any(names(r) %in% c("PCA","HCPC","HEATMAP","PLSDA","OPLSDA","RF","VOLCANO","VIP_plot"))) {
+        note("Hypothèse indisponible ou sans champ exploitable : ",h,".")
+        return(NULL)
+      }
+      skipped <- names(r)[vapply(r,function(x) is.list(x) && (isTRUE(x$skipped) || ok(x$skip_reason)),logical(1))]
+      for (k in names(r)) if (!is.list(r[[k]]) || k %in% skipped) r[[k]] <- NULL
+      if (!length(Filter(function(z) length(z)>0L,r))) return(NULL)
+      save_plots(r,h)
+      pc <- r$PCA
+      var_pc <- attempt(if (isS4(pc$model)) attr(pc$model,"R2",exact=TRUE)
+                        else if (is.list(pc$model)) pc$model$R2,h)
+      axes <- unlist(pc$parameters[c("pc_x","pc_y")],use.names = FALSE)
+      axes <- as.integer(axes)
+      axes <- axes[axes %in% seq_along(var_pc)]
+      expo <- if (length(axes)) setNames(var_pc[axes],paste0("PC",axes))
+      groups <- if (nrow1(pc$tab_pca)) unique(as.character(pc$tab_pca$Group)) else NULL
+      groups <- groups[valid(groups)]
+      models <- list("PLS-DA"=r$PLSDA,"OPLS-DA"=r$OPLSDA)
+      models <- lapply(Filter(length,models),function(m) {
+        v <- m$vip %or% m$all_vip
+        if (!nrow1(v)) v <- m$all_vip
+        # Dans les deux modèles supervisés, le champ Q2 est le Q2(cum) de ropls.
+        q2y <- if (ok(m[["Q2Y"]])) m[["Q2Y"]] else m[["Q2"]]
+        list(x=one(m$R2X), y=one(m$R2Y), q=one(q2y), p=one(m$permutation_pval),
+             cv=m$bootstrap_cv, args=m$params, vip=if (nrow1(v)) head(v,opt$n),
+             thresholded=nrow1(m$vip), no_vip=is.data.frame(m$vip) && !nrow(m$vip))
+      })
+      volcano <- lapply(r$VOLCANO[intersect(names(r$VOLCANO),c("global_univariate","exploratory"))],function(v) {
+        z <- v$volcano_stats
+        if (!nrow1(z)) return(NULL)
+        flag <- as.character(z$Significance)
+        can_count <- opt$counts && length(flag) && all(flag %in% c("Increase","Decrease","Non_Significant"))
+        list(tab=head(z,opt$n), test=unique(z$test), n=if (opt$counts) nrow(z),
+             up=if (can_count) sum(flag=="Increase"), down=if (can_count) sum(flag=="Decrease"))
+      })
+      cross <- read_tab(file.path(D,"Cross_method",h,"cross_method_summary.csv"),opt$n)
+      list(info=r$report_info, skipped=skipped, groups=groups, sizes=group_size(pc$tab_pca), axes=expo,
+           perm=pc$stats, pca_args=pc$parameters, hc=r$HCPC$methods, heat=r$HEATMAP$params, models=models,
+           oob=r$RF$OOB_error, mat=r$RF$Confusion_mat, imp=if (nrow1(r$RF$all_vip)) head(r$RF$all_vip,opt$n),
+           rfargs=if (is.list(r$RF$model)) r$RF$model[intersect(c("num.trees","mtry","min.node.size","treetype"),names(r$RF$model))],
+           thresholds=r$VOLCANO$parameters, volc=Filter(length,volcano), cross=cross)
+    }
+    hyp <- setNames(lapply(names(spec$rds),function(h) attempt(extract(h),paste("les résultats de",h))),names(spec$rds))
+    hyp <- Filter(length,hyp)
+    if (length(external))
+      note("Les PDF ci-dessous n’ont pas pu être incorporés. Consulter les originaux dans Results/Charts. Les figures issues des archives RDS sont signalées séparément.")
+    
+    # Texte utilisateur et exports protégés, sans interprétation de Markdown ou de TeX.
+    fmt <- function(v) {
+      if (!length(v)) return("–")
+      if (is.factor(v)) v <- as.character(v)
+      vapply(v,function(x) {
+        if (is.na(x) || !nzchar(trimws(as.character(x)))) return("–")
+        if (is.logical(x)) return(if (x) "Oui" else "Non")
+        if (is.numeric(x)) return(if (!is.finite(x)) "–" else format(x,digits=12,trim=TRUE,decimal.mark=","))
+        as.character(x)
+      },character(1),USE.NAMES=FALSE)
+    }
+    short <- function(x,n=60) ifelse(nchar(x)>n,paste0(substr(x,1,n-1),"…"),x)
+    pct <- function(x) ifelse(is.na(x),"–",paste0(formatC(x,format="f",digits=1,decimal.mark=",")," %"))
+    escape <- function(x, width=18) {
+      z <- gsub("[[:space:]]+"," ",fmt(x))
+      z <- gsub(paste0("([^[:space:]]{",width,"})(?=[^[:space:]])"),"\\1\u0001",z,perl=TRUE)
+      z <- gsub("\\","\u0002",z,fixed=TRUE)
+      z <- gsub("([#$%&_{}])","\\\\\\1",z,perl=TRUE)
+      z <- gsub("~","\\textasciitilde{}",z,fixed=TRUE)
+      z <- gsub("^","\\textasciicircum{}",z,fixed=TRUE)
+      z <- gsub("\u0002","\\textbackslash{}",z,fixed=TRUE)
+      gsub("\u0001","\\allowbreak{}",z,fixed=TRUE)
+    }
+    # Même contenu scientifique pour les deux moteurs. La mise en page intervient ensuite.
+    items <- list()
+    add <- function(type, value = NULL, ...) {
+      items[[length(items)+1L]] <<- list(type=type, value=value, ...)
+      invisible(NULL)
+    }
+    tex <- function(...) if (!native) add("tex",paste0(...,collapse=""))
+    text <- function(x) if (ok(x)) { if (native) add("text",x) else tex(escape(x),"\\par") }
+    hint <- function(x) if (ok(x)) { if (native) add("hint",x) else tex("\\hint{",escape(x),"}") }
+    minor <- function(x) if (native) add("minor",x) else tex("\\minor{",escape(x),"}")
+    chapter <- function(x) if (native) add("chapter",x) else tex("\\clearpage\\section{",escape(x,8),"}")
+    subhead <- function(x) if (native) add("subhead",x) else tex("\\Needspace{5\\baselineskip}\\subsection{",escape(x),"}")
+    caption <- function(x) if (native) add("caption",x) else tex("\\figtext{",escape(x),"}")
+    comment <- function(...) {
+      vals <- list(...)
+      if (opt$comments && all(vapply(vals,ok,logical(1)))) hint(paste0(vapply(vals,function(x) fmt(x)[1],""),collapse=""))
+    }
+    # Les synthèses conservent leur mise en page. Les chapitres distinguent
+    # les réglages des valeurs observées, même lorsqu'ils partagent un JSON.
+    detailed <- FALSE
+    fields <- function(z, heading="", param=FALSE) {
+      z <- present(z)
+      if (!length(z)) return(invisible(NULL))
+      val <- vapply(z,function(v) paste(fmt(v),collapse=if (is.numeric(v)) "  ·  " else ", "),"")
+      if (native) return(add("fields",val,heading=heading,param=param))
+      if (nzchar(heading)) minor(heading)
+      k <- if (length(val)>1L && all(nchar(val)<=27L)) 2L else 1L
+      n <- ceiling(length(val)/k)
+      cells <- matrix(c(rbind(names(val),val),rep("",2*(n*k-length(val)))),nrow=n,byrow=TRUE)
+      colnames(cells) <- rep(c(if (param) "Paramètre" else "Indicateur","Valeur"),k)
+      tab(as.data.frame(cells,check.names=FALSE),rep(c(1.38,1),k),small=TRUE)
+    }
+    pairs <- function(z, compact=FALSE) {
+      if (detailed) return(fields(z))
+      z <- present(z)
+      if (length(z)) {
+        a <- vapply(z,function(v) paste(fmt(v),collapse=", "),"")
+        if (compact) a <- short(a,48)
+        if (native) return(add("pairs",paste(names(z),a,collapse="     /     ")))
+        tex("{\\small ",paste0("\\textbf{",escape(names(z)),"}~",escape(a),collapse="\\quad "), "\\par}")
+      }
+    }
+    # Colonnes de largeur fixe et en-têtes répétés lors d'un saut de page.
+    tab <- function(x, widths=NULL, title=NULL, small=FALSE) {
+      if (!nrow1(x) || !ncol(x)) return(invisible(NULL))
+      if (!is.null(title)) minor(title)
+      widths <- (widths %or% rep(1,ncol(x)))
+      widths <- widths/sum(widths)
+      if (native) return(add("table", lapply(x,fmt), widths=widths, small=small))
+      cols <- paste0(">{\\raggedright\\arraybackslash}p{\\dimexpr",
+                     sprintf("%.5f", widths),"\\linewidth-2\\tabcolsep\\relax}",collapse="")
+      tex("\\begingroup",if(small) "\\fontsize{8.5}{11}\\selectfont" else "\\small",
+          "\\begin{longtable}{",cols,"}\\toprule")
+      row <- function(v) paste0(paste(v,collapse=" & ")," \\\\")
+      br <- pmax(4L,pmin(22L,floor(widths*67)))
+      tex(row(paste0("\\textbf{\\color{deep}",mapply(escape,names(x),br,USE.NAMES=FALSE),"}")),
+          "\\midrule\\endhead\\bottomrule\\endfoot")
+      z <- mapply(escape,x,br,SIMPLIFY=FALSE,USE.NAMES=FALSE)
+      for (i in seq_len(nrow(x))) tex(row(vapply(z,"[","",i)))
+      tex("\\end{longtable}\\endgroup")
+    }
+    data <- function(...) data.frame(...,check.names=FALSE,stringsAsFactors=FALSE)
+    subset_tab <- function(x, fields, title=NULL, limit=opt$n) {
+      if (!nrow1(x)) return()
+      keys <- intersect(names(fields),names(x))
+      if (!length(keys)) return()
+      a <- head(x[,keys,drop=FALSE],limit)
+      measures <- c("ratio_detected_to_filled","Log2_Median_before","Log2_Median_after","Log2_FC","IQR_Ratio")
+      for (k in intersect(keys,measures)) {
+        v <- suppressWarnings(as.numeric(a[[k]]))
+        if (all(is.na(a[[k]]) | is.finite(v))) a[[k]] <- signif(v,6L)
+      }
+      names(a) <- unname(fields[keys])
+      w <- if ("ratio_detected_to_filled" %in% keys) c(1,1,1,1.7)
+      else if ("Log2_Median_before" %in% keys) c(.85,1.12,1.12,1,1.38)
+      else if ("feature_id" %in% keys) c(.74,rep(1.45,ncol(a)-1))
+      else c(2.4,rep(1,ncol(a)-1))
+      tab(a,w[seq_len(ncol(a))],title,ncol(a)>4)
+    }
+    cards <- function(values,k=3,height="21mm") {
+      values <- present(values)
+      if (!length(values)) return()
+      if (native) return(add("cards",vapply(values,function(x) fmt(x)[1],""),k=k))
+      tex("\\par\\begingroup\\setlength{\\fboxsep}{7pt}\\setlength{\\parskip}{0pt}")
+      for (i in seq_along(values)) {
+        tex("\\begin{minipage}{",sprintf("%.3f",.965/k),"\\linewidth}\\itemstat{",
+            height,"}{",escape(values[[i]]),"}{",escape(names(values)[i]),"}\\end{minipage}%",
+            "\n",if (i %% k==0 || i==length(values)) "\\par\\vspace{3mm}" else "\\hfill%")
+      }
+      tex("\\endgroup")
+    }
+    
+    # Repères de synthèse. Les noms des hypothèses et les effectifs de l’ACP
+    # restent séparés des indicateurs de la matrice et des paramètres.
+    summary_tiles <- function(title,labels,n=NULL) {
+      minor(title)
+      k <- if (length(labels)>2 && all(nchar(labels)<=20)) 3L else min(2L,length(labels))
+      if (is.null(n) && (length(labels)>3*k || sum(nchar(labels))>185))
+        return(text(short(paste(labels,collapse="   ·   "),185)))
+      if (native) return(add("tiles",labels,counts=n,k=k))
+      tex("\\par\\begingroup\\setlength{\\fboxsep}{0pt}\\setlength{\\parskip}{0pt}")
+      for (i in seq_along(labels)) {
+        tex("\\begin{minipage}{",sprintf("%.3f",if (k==1L) 1 else .971/k),"\\linewidth}",
+            "\\colorbox{bluex}{\\hspace{1mm}\\colorbox{soft}{",
+            "\\begin{minipage}{\\dimexpr\\linewidth-1mm\\relax}\\vspace*{2.5mm}",
+            "\\raggedright\\leftskip=3mm\\rightskip=2mm\\small\\bfseries ",
+            if (!is.null(n)) paste0("{\\large\\color{deep}",escape(n[i]),"}\\hspace{3mm}\\mdseries "),
+            escape(labels[i],10),"\\strut\\par\\vspace{2.5mm}\\end{minipage}}}\\end{minipage}%",
+            "\n",if (i%%k==0 || i==length(labels)) "\\par\\vspace{2mm}" else "\\hfill%")
+      }
+      tex("\\endgroup")
+    }
+    
+    # Synthèses autorisées. Les deux dessins sont vectoriels, sans objets statistiques.
+    bars <- function(labels, n, file, height, final_bar=FALSE) {
+      if (!length(n)) return()
+      dat <- data(label=factor(labels,levels=rev(labels)),n=as.numeric(n))
+      colors <- grDevices::colorRampPalette(c("#A7CDF6","#347FDC"))(length(n))
+      if (final_bar) colors[labels=="Matrice finale"] <- "#163B67"
+      p <- ggplot2::ggplot(dat,ggplot2::aes(x=n,y=label)) +
+        ggplot2::geom_col(fill=colors,width=.56,orientation="y") +
+        ggplot2::geom_text(ggplot2::aes(label=n),hjust=-.24,size=3.65,color="#163B67",fontface="bold") +
+        ggplot2::scale_x_continuous(limits=c(0,max(1,n)*1.24),expand=c(0,0)) +
+        ggplot2::theme_void(base_size=11) +
+        ggplot2::theme(axis.text.y=ggplot2::element_text(color="#1A2C42",hjust=1,
+                                                         margin=ggplot2::margin(r=11)),plot.margin=ggplot2::margin(0,0,0,1))
+      if (native) return(add("plot",p,height=height*25.4))
+      ggplot2::ggsave(file,p,width=6.55,height=height,bg="white",
+                      device=if (capabilities("cairo")) grDevices::cairo_pdf else grDevices::pdf)
+      tex("\\noindent\\includegraphics[width=\\linewidth]{",file,"}\\par")
+    }
+    show_flow <- function() {
+      if (!opt$flow || !nrow(flow)) return()
+      bars(flow$step,flow$n,"filtrage.pdf",.38*nrow(flow)+.13,TRUE)
+      caption("Features conservées à chaque étape documentée, dans l’ordre du traitement.")
+    }
+    # Même dessin vectoriel dans le PDF natif et sous XeLaTeX.
+    panel <- function(file,draw) {
+      build <- function() {
+        mm <- function(x) grid::unit(x,"mm")
+        from_top <- function(y) grid::unit(1,"npc")-mm(y)
+        parts <- list()
+        rect <- function(x,y,w,h,col) {
+          parts[[length(parts)+1L]] <<- grid::rectGrob(mm(x),from_top(y),mm(w),mm(h),
+                                                       just=c("left","top"),gp=grid::gpar(col=NA,fill=col))
+        }
+        put <- function(s,x,y,pt,col="#1A2C42",bold=FALSE,align="centre") {
+          parts[[length(parts)+1L]] <<- grid::textGrob(s,mm(x),from_top(y),just=c(align,"centre"),
+                                                       gp=grid::gpar(fontsize=pt,col=col,fontface=if (bold) 2 else 1,lineheight=1.05))
+        }
+        height <- draw(rect,put)
+        list(grob=do.call(grid::grobTree,parts),height=height)
+      }
+      if (native) {
+        add("panel",build)
+      } else {
+        # Mesurer les noms avec la même police que celle du tableau inséré.
+        device <- if (cairo) grDevices::cairo_pdf else grDevices::pdf
+        device("mesures.pdf",pointsize=10)
+        id <- grDevices::dev.cur()
+        tab <- tryCatch(build(),finally=grDevices::dev.off(id))
+        ggplot2::ggsave(file,tab$grob,width=170,height=tab$height,units="mm",bg="white",device=device)
+        tex("\\noindent\\includegraphics[width=\\linewidth]{",file,"}\\par")
+      }
+    }
+    
+    show_ann <- function() {
+      if (!opt$coverage) return()
+      if (ok(coverage)) {
+        cards(list("Features finales"=length(final),"Annotées"=length(hit),
+                   "Sans annotation"=length(final)-length(hit),"Couverture"=pct(coverage)),4,"16mm")
+        if (native) add("coverage",coverage/100)
+        tex("\\noindent\\hbox to \\linewidth{\\color{bluex}\\rule{",
+            sprintf("%.6f",coverage/100),"\\linewidth}{5pt}\\color{linecol}\\leaders\\hrule height 5pt\\hfill}\\par")
+        hint("En bleu, features annotées. En gris, features sans annotation.")
+      }
+      if (length(by_source)) {
+        bars(names(by_source),lengths(by_source),"sources.pdf",.36*length(by_source)+.08)
+      }
+      note_ann <- "Une annotation est une proposition d’identité. Une même feature peut recevoir des noms différents selon la bibliothèque."
+      if (is.null(multi)) return(hint(note_ann))
+      panel("annotations_sources.pdf",function(rect,put) {
+        n <- length(multi)
+        label <- if (n==1L) "feature présente dans" else "features présentes dans"
+        x <- 3 + 25.4*graphics::strwidth(as.character(n),"inches",cex=1.5,font=2)
+        put(n,0,6.6,15,"#205DA9",TRUE,"left")
+        put(paste0(label,"\nplusieurs sources"),x,6.6,8.6,"#243F5B",TRUE,"left")
+        rect(61,1.3,.35,10.6,"#CDDAEA")
+        put(paste(wrap(note_ann,103,8.6),collapse="\n"),66,6.6,8.6,"#50677F",FALSE,"left")
+        14
+      })
+    }
+    # Les sources se recoupent, seule la couverture globale utilise des parts complémentaires.
+    annotation_panel <- function(total,annotated,rate,multiple,sources) {
+      metrics <- present(list("Features finales"=total,"Avec annotation"=annotated,
+                              "Sans annotation"=total-annotated,"Plusieurs sources"=multiple))
+      if (native) return(add("annotation",metrics,rate=rate,sources=sources))
+      tex("\\Needspace{65mm}")
+      cards(c(list("Taux de couverture"=if (ok(rate)) pct(rate)),metrics),length(metrics)+as.integer(ok(rate)),"17mm")
+      if (ok(rate)) tex("\\noindent\\hbox to \\linewidth{\\color{deep}\\rule{",sprintf("%.6f",rate/100),
+                        "\\linewidth}{7pt}\\color{linecol}\\leaders\\hrule height 7pt\\hfill}\\par")
+      if (length(sources)) cards(as.list(sources),length(sources),"15mm")
+    }
+    mat_label <- function(x) {
+      keys <- c(Final_output="Complète sans annotations", Final_output_annotated="Sous-matrice annotée",
+                Final_output_annotated_complete="Complète avec annotations disponibles")
+      if (length(x) && x %in% names(keys)) unname(keys[x]) else x
+    }
+    group_text <- function(z) {
+      if (length(z$sizes)) paste(paste0(names(z$sizes)," (",z$sizes,")"),collapse=", ")
+      else if (length(z$groups)) paste(z$groups,collapse=", ")
+    }
+    # Les deux tests de permutation du Q² et la PERMANOVA ont leurs propres champs.
+    quick <- function(sel) {
+      if (!length(sel)) return()
+      # Valeurs cumulées des modèles, dans l’ordre des colonnes du tableau.
+      scores <- function(m) c(one(m$x),one(m$y),one(m$q),one(m$p))
+      number <- function(v) {
+        if (is.na(v)) return("–")
+        if (grepl("^< *0[.,][0-9]+$",v)) return(sub("[.]",",",v))
+        v <- suppressWarnings(as.numeric(sub(",",".",v,fixed=TRUE)))
+        if (!is.finite(v)) return("–")
+        if (v>0 && v<.001) return("< 0,001")
+        if (v<0 && v > -.001) return("> -0,001")
+        formatC(v,format="f",digits=3,decimal.mark=",")
+      }
+      values <- t(vapply(sel,function(z) {
+        v <- c(one(z$perm$r_squared),one(z$perm$p_value),scores(z$models[["PLS-DA"]]),
+               scores(z$models[["OPLS-DA"]]),one(z$oob))
+        vapply(v,number,"")
+      },character(11)))
+      keep <- colSums(values!="–")>0L
+      if (!any(keep)) return(hint(paste(short(names(sel),32),collapse="   ·   ")))
+      # Chaque modèle supervisé présent garde ses quatre indicateurs.
+      keep[3:6] <- any(keep[3:6])
+      keep[7:10] <- any(keep[7:10])
+      values <- values[,keep,drop=FALSE]
+      labels <- short(names(sel),30)
+      models <- c("ACP · PERMANOVA","PLS-DA","OPLS-DA","Forêt aléatoire")
+      group <- rep(1:4,c(2,4,4,1))[keep]
+      metric <- c("R²","p",rep(c("R²X","R²Y","Q²Y","p (perm.)"),2),"Erreur OOB")[keep]
+      ix <- unique(group)
+      cell <- c(18,18,rep(c(10.2,10.2,10.8,14),2),22)[keep]
+      widths <- pmax(c(36,24,24,22)[ix],vapply(ix,function(j) sum(cell[group==j]),0))
+      first <- min(49,max(22,170-sum(widths)))
+      widths <- widths*(170-first)/sum(widths)
+      left <- first+c(0,head(cumsum(widths),-1))
+      panel("modeles.pdf",function(rect,put) {
+        rows <- lapply(labels,function(s) {
+          lines <- wrap(s,first-4,8.4,TRUE)
+          n <- if (have_ann) 2L else 3L
+          if (length(lines)>n) lines <- c(head(lines,n-1L),short(lines[n],max(1,nchar(lines[n])-1L)))
+          lines
+        })
+        rh <- pmax(8.7,2+3.6*lengths(rows))
+        # Une couleur par famille. Les valeurs gardent le même ordre pour les deux modèles.
+        blue <- "#1F5CA5"
+        teal <- "#096D67"
+        grey <- "#53687B"
+        line <- "#D4DFE9"
+        ink <- "#172F48"
+        rect(0,0,first,23,"#F3F7FA")
+        rect(0,0,first,.55,"#9AAFC4")
+        family <- 1L+(ix>1)
+        for (f in unique(family)) {
+          at <- which(family==f)
+          start <- left[at[1]]
+          width <- sum(widths[at])
+          col <- c(blue,teal)[f]
+          rect(start,0,width,8.5,c("#EAF2FC","#E5F4F2")[f])
+          rect(start,0,width,.55,col)
+          put(c("Modèles non supervisés","Modèles supervisés")[f],start+width/2,4.55,if (f==1) 7.8 else 8.5,col,TRUE)
+        }
+        put("Hypothèse",1.6,11.5,8.5,ink,TRUE,"left")
+        centres <- numeric(length(group))
+        for (j in seq_along(ix)) {
+          col <- which(group==ix[j])
+          span <- widths[j]*cell[col]/sum(cell[col])
+          centres[col] <- left[j]+cumsum(span)-span/2
+          put(models[ix[j]],left[j]+widths[j]/2,12.6,if (ix[j]==4) 7.8 else 8.8,ink,TRUE)
+          put(metric[col],centres[col],19.2,ifelse(metric[col]=="p (perm.)",7.35,8.1),c(blue,teal)[family[j]],TRUE)
+        }
+        top <- 23
+        rect(0,top-.25,170,.25,"#A7BBCD")
+        for (i in seq_along(rows)) {
+          mid <- top+rh[i]/2
+          if (i%%2==0) rect(0,top,170,rh[i],"#F3F7FA")
+          put(paste(rows[[i]],collapse="\n"),1.6,mid,8.4,ink,TRUE,"left")
+          put(values[i,],centres,mid,ifelse(nchar(values[i,])>6 & metric=="Q²Y",6.8,8.2))
+          top <- top+rh[i]
+        }
+        rect(left-.1,8.5,.18,top-8.5,line)
+        rect(0,top,170,.25,"#A7BBCD")
+        
+        # Chaque colonne du guide ne décrit que les modèles présents.
+        pls <- any(ix %in% 2:3)
+        top <- top+7
+        put("Repères de lecture",0,top,10.1,ink,TRUE,"left")
+        key <- c(if (pls) "R²X, R²Y et Q²Y cumulés sur les composantes retenues",
+                 if (any(values=="–")) "–  Valeur indisponible")
+        if (length(key)) put(paste(key,collapse="     "),170,top,8.2,grey,FALSE,"right")
+        top <- top+6.6
+        entries <- list(
+          if (pls) c("R²X","Variance de X expliquée",
+                     if (3L %in% ix) "En OPLS-DA, R²X(p) est la part prédictive liée à Y et R²X(o) la part orthogonale à Y."
+                     else "Part de la variance des variables captée par les composantes du modèle."),
+          if (pls) c("R²Y","Qualité de l’ajustement",
+                     "Part de la variance de la réponse Y expliquée sur les données d’apprentissage."),
+          if (pls) c("Q²Y","Capacité prédictive",
+                     "Part de la variance de Y prédite en validation croisée. Un Q²Y élevé reste possible même si R²X est faible."),
+          if (1L %in% ix) c("R² et p","PERMANOVA",
+                            "R² mesure la part de variation liée au groupe dans l’ACP. Le test par permutation évalue cette association."),
+          if (pls) c("p (perm.)","Test de permutation",
+                     "Probabilité estimée d’obtenir un Q²Y au moins aussi élevé après permutation des groupes."),
+          if (4L %in% ix) c("OOB","Erreur hors sac",
+                            "Taux d’erreur sur les échantillons classés par les arbres qui ne les ont pas utilisés pour leur apprentissage.")
+        )
+        entries <- Filter(length,entries)
+        guide <- function(i,x) {
+          if (i>length(entries)) return(0)
+          item <- entries[[i]]
+          col <- if (item[2]=="PERMANOVA") blue else teal
+          put(item[1],x,top,9.2,col,TRUE,"left")
+          put(item[2],x+if (x==0 && pls) 11 else 17,top,8.8,ink,TRUE,"left")
+          lines <- wrap(item[3],if (length(entries)==1) 168 else 80,8.4)
+          put(paste(lines,collapse="\n"),x,top+4.4+1.85*(length(lines)-1),8.4,grey,FALSE,"left")
+          7.6+3.7*length(lines)
+        }
+        start <- top
+        n <- ceiling(length(entries)/2)
+        for (i in seq_len(n)) top <- top+max(guide(i,0),guide(i+n,90))
+        if (length(entries)>1) rect(85,start-1.6,.18,top-start-2,line)
+        # Les anciens exports ne précisent pas toujours le nombre de permutations.
+        counts <- unlist(lapply(sel,function(z) c(
+          if (ok(z$perm$p_value)) one(z$perm$n_permutations),
+          unlist(lapply(z$models,function(m) if (ok(m$p)) one(m$args$n_permutations))))))
+        if (length(counts)) {
+          explanation <- if (all(counts %in% 1000))
+            "Avec 1 000 permutations, la p-valeur minimale vaut environ 0,000999 et s’affiche « < 0,001 »."
+          else if (all(counts %in% c(999,1000,NA)))
+            "La p-valeur minimale vaut 0,001 avec 999 permutations et environ 0,000999 avec 1 000."
+          else "Pour N permutations réalisées, la p-valeur minimale vaut 1 ÷ (N + 1)."
+          rect(0,top-.5,170,.2,line)
+          put("Permutations",0,top+4.7,9,ink,TRUE,"left")
+          put(explanation,31,top+4.7,8.4,grey,FALSE,"left")
+          top <- top+9
+        }
+        if (pls) {
+          rect(0,top-.5,170,.2,line)
+          put(if (cairo) "R²Y − Q²Y > 0,3" else "R²Y - Q²Y > 0,3",0,top+4.7,9,ink,TRUE,"left")
+          put("Un tel écart peut signaler un surapprentissage, même si le R²Y est proche de 1.",31,top+4.7,8.4,grey,FALSE,"left")
+          top <- top+7
+        }
+        top
+      })
+    }
+    feature_counts <- list("Features initiales"=n_id(initial),"Features finales"=n_id(final),
+                           "Hypothèses incluses"=if (opt$counts && length(hyp)) length(hyp),
+                           "Features annotées"=if (!length(hyp) && opt$coverage) n_id(hit))
+    sample_counts <- list("Échantillons biologiques"=blank$n_samples,"Contrôles qualité"=blank$n_qc,"Blancs"=blank$n_blanks)
+    qc_values <- list("Fenêtre de rétention (s)"=if (ok(rt$dead_volume_zone) && ok(rt$flushing_zone))
+      paste(fmt(rt$dead_volume_zone),"à",fmt(rt$flushing_zone)),
+      "Seuil du rapport aux blancs"=blank$ratio_threshold,
+      "Valeurs manquantes · seuil global"=miss$General_threshold,
+      "CV permissif"=cv1$CV_threshold,"CV strict"=cv2$CV_threshold,
+      "rCV médian avant tGAM"=drift$median_rCV_before_per_feature,
+      "rCV médian après tGAM"=drift$median_rCV_after_per_feature,
+      "Échantillons exclus"=n_out,"Normalisation"=norm,"Mise à l’échelle"=scale_method)
+    qc_values <- present(qc_values)
+    have_qc <- (nrow(flow)>0 && opt$flow) || length(qc_values) || length(qc_counts)
+    have_ann <- opt$coverage && (ok(coverage) || length(by_source))
+    have_stats <- length(hyp)>0
+    lead <- function(i,s) {
+      if (native) return(add("overview",s,index=i))
+      tex("\\clearpage\\eyebrow{SYNTHÈSE\\quad /\\quad ",sprintf("%02d",i),"}\\vspace{2mm}")
+      tex("\\hero{",escape(s),"}\\ruleblue\\vspace{3mm}")
+    }
+    
+    if (!native) {
+      tex("\\color{ink}\\pagestyle{fancy}\\fancyhead[L]{\\footnotesize\\color{muted}",escape(short(opt$study,55)),"}",
+          "\\hypersetup{colorlinks=true,linkcolor=deep,urlcolor=deep,bookmarksnumbered=true}",
+          "\\thispagestyle{empty}\\raggedright")
+      if (nzchar(opt$logo)) tex("\\includegraphics[height=17mm,width=54mm,keepaspectratio]{",opt$logo,"}\\par")
+      tex("\\vspace*{12mm}\\eyebrow{MÉTABOLOMIQUE NON CIBLÉE\\quad ·\\quad LC-MS/MS}",
+          "{\\color{linecol}\\rule{\\linewidth}{.65pt}}\\par\\vspace{26mm}",
+          "{\\fontsize{32}{39}\\selectfont\\bfseries ",escape(short(opt$title,135),13),"\\par}",
+          "\\vspace{3mm}\\ruleblue\\vspace{4mm}",
+          "{\\Large\\color{deep}",escape(short(opt$study,130)),"\\par}",
+          "{\\large Rapport d’analyse métabolomique LC-MS/MS\\par}")
+      if (nzchar(opt$description)) {
+        tex("\\vspace{5mm}\\begin{minipage}{.91\\linewidth}\\raggedright")
+        hint(short(opt$description,490))
+        tex("\\end{minipage}\\par")
+      }
+      tex("\\vfill {\\color{linecol}\\rule{\\linewidth}{.65pt}}\\par\\vspace{3mm}")
+      if (nzchar(opt$author)) tex("{\\large\\bfseries ",escape(short(opt$author,115)),"\\par}")
+      if (nzchar(opt$lab)) text(short(opt$lab,130))
+      hint(opt$date)
+    }
+    
+    if (has("overview")) {
+      lead(1,"Vue d’ensemble")
+      if (native) add("study",short(opt$study,92))
+      tex("{\\Large\\bfseries ",escape(short(opt$study,92)),"\\par}")
+      if (nzchar(opt$description)) text(short(opt$description,285))
+      if (ok(method)) pairs(list("Prétraitement"=method))
+      if (length(present(sample_counts))) {
+        minor("Échantillons à l’entrée du filtre sur les blancs")
+        cards(sample_counts,length(present(sample_counts)))
+      }
+      if (length(present(feature_counts))) {
+        minor("Périmètre analytique")
+        cards(feature_counts,length(present(feature_counts)))
+      }
+      if (have_stats) summary_tiles("Hypothèses du rapport",names(hyp))
+      tex("\\vfill")
+      hint("Une feature est un signal caractérisé par son rapport masse sur charge et son temps de rétention. Plusieurs signaux peuvent correspondre au même composé.")
+      if (opt$counts) hint("Les effectifs de features, les proportions et les effectifs par groupe sont des dénombrements descriptifs sur les exports. Les statistiques proviennent des analyses enregistrées.")
+      if (have_qc) {
+        lead(2,"Filtrage et qualité")
+        show_flow()
+        if (length(qc_values) && opt$summaries) {
+          tab(data("Indicateur"=names(qc_values),"Valeur"=vapply(qc_values,function(x) short(fmt(x)[1],50),"")),
+              c(1.18,1),"Contrôles et méthodes",TRUE)
+        }
+        if (!opt$summaries) pairs(qc_values,TRUE)
+        if (length(qc_counts)) {
+          groups <- names(qc_counts)
+          groups[groups=="Bio"] <- "Échantillons biologiques"
+          groups[groups=="QC"] <- "Contrôles qualité"
+          summary_tiles("ACP de contrôle après traitement",groups,qc_counts)
+        }
+        if (length(notes)) hint("Des observations sur les sources figurent à la fin du rapport.")
+        hint("Le retrait d’un échantillon et le filtrage d’une feature concernent deux dimensions différentes de la matrice.")
+      }
+      if (have_ann || have_stats) {
+        lead(if (have_qc) 3 else 2, if (have_ann && have_stats) "Annotations et résultats" else
+          if (have_ann) "Couverture des annotations" else "Résultats statistiques")
+        if (have_ann) show_ann()
+        if (have_stats) {
+          n <- if (have_ann) 3L else 6L
+          minor(paste0("Résultats par hypothèse",if (length(hyp)>n) paste0("   ·   ",n," premières sur ",length(hyp))))
+          if (opt$summaries) quick(head(hyp,n)) else hint(short(paste(names(hyp),collapse="   ·   "),165))
+        }
+      }
+    }
+    
+    
+    # Rédaction des chapitres uniquement si l'on a quelque chose à montrer.
+    block <- function(title, body, level=2L) {
+      i <- length(items)+1L
+      if (level==1L) chapter(title) else subhead(title)
+      force(body)
+      if (length(items)==i) items[[i]] <<- NULL
+    }
+    labels <- c(LOESS_param="Correction de dérive par LOESS",CentWavePredIsoParam="Détection des pics par centWave",obiwarp_param="Alignement par Obiwarp",
+                PeakDensityParam="Regroupement par densité",FillChromPeaksParam="Remplissage des pics manquants",
+                adduct_search_params="Adduits et isotopes",MS2_export_Param="Export des spectres MS/MS",
+                Preprocessing_method_Param="Import depuis GNPS2 Everything Bagel", RT_window_Param="Fenêtre de rétention",
+                blank_filtering_params="Filtrage sur les blancs",Quality_Control_Standards_params="Standards internes",
+                Quality_Control_Pre_processing_params="Contrôle des intensités totales",
+                Quality_Control_After_norma_params="Intensités après normalisation",
+                Missing_values_params="Données manquantes",Imputation_params="Imputation",
+                Permissive_CV_params="CV permissif",Strict_CV_params="CV strict",tGAM_param="Correction de dérive par tGAM",
+                Normalization_parameters="Normalisation",Scaling_params="Mise à l’échelle",PCA_QC_params="ACP de contrôle",
+                InHouse_annotation_Param="Bibliothèque interne",GNPS_EB_annotation_Param="GNPS2 Everything Bagel",
+                GNPS_FBMNW_annotation_Param="GNPS2 FBMN",CD_Annotation_parameters="Compound Discoverer",
+                Propor_non_norma_var_permissive_CV="Normalité avant le filtre permissif",
+                Propor_non_norma_var_strict_CV="Normalité avant le filtre strict")
+    names_fr <- c(non_normal_prop="Proportion non normale",n_tested="Features testées",
+                  n_not_testable="Features non testables",linear="Ajustement linéaire",spline="Ajustement par spline",
+                  uncorrected="Sans correction",label_size="Taille des libellés",polarity="Polarité",
+                  n_span_grid="Nombre de valeurs du span",degree="Degré",span_mode="Sélection du span",
+                  ppm="Tolérance (ppm)",snthresh="Seuil signal/bruit",peakwidth="Largeur des pics",
+                  smooth_curve="Courbe lissée",label_qc="Libellés QC",label_bio="Libellés biologiques",
+                  pc_x="Axe horizontal",pc_y="Axe vertical",date="Date",center="Centrage",sigma="Dispersion (sigma)",
+                  is_EB="Import Everything Bagel",vip_source="Source des VIP",top_n="Nombre de variables affichées",
+                  minFraction="Fraction minimale",minSamples="Effectif minimal",binSize="Largeur de classe",bw="Bande passante",
+                  step_size="Pas",min.node.size.rf="Taille minimale des nœuds",log_scale="Échelle logarithmique",
+                  show_stats="Statistiques affichées",show_batch_lines="Limites des lots",show_ellipse="Ellipses",
+                  show_labels_rf="Libellés",logfc_thresh="Seuil de log10(FC)",pval_thresh="Seuil de p ajustée",
+                  workers="Processus",splitrule="Règle de partition",method="Méthode",scale="Échelle",model="Modèle",mode="Mode",CV_threshold="Seuil du CV",
+                  use_robust_CV="CV robuste",dead_volume_zone="Borne basse (s)",flushing_zone="Borne haute (s)",
+                  n_blanks="Blancs",n_samples="Échantillons biologiques",n_qc="Contrôles qualité",
+                  n_features_input="Features en entrée",n_features_kept="Features retenues",n_features_removed="Features retirées",
+                  ratio_threshold="Rapport minimal au blanc",General_threshold="Seuil global",QC_threshold="Seuil QC",
+                  BIO_threshold="Seuil biologique",Group_BIO_threshold="Seuil par groupe",n_values_forced_to_zero="Valeurs ramenées à zéro",
+                  median_rCV_before_per_feature="rCV médian avant correction",median_rCV_after_per_feature="rCV médian après correction",
+                  show_ellipses="Ellipses",show_labels="Libellés",score_threshold="Seuil du score",ppm_precursor="Précurseur (ppm)",
+                  ppm_fragment="Fragments (ppm)",rt_tolerance_sec="Tolérance de rétention (s)",min_mqscore="Score MQ minimal",
+                  max_ppm_error="Erreur maximale (ppm)",min_cosine="Cosinus minimal",mz_tol_ppm="Tolérance sur m/z (ppm)",
+                  rt_tol_sec="Tolérance temporelle (s)",n_features="Features",n_isotopes="Isotopes",n_duplicates="Doublons",
+                  n_pairs_tested="Paires évaluées",n_compounds="Composés",n_merged_rows="Lignes après regroupement",
+                  hclust_method="Agrégation",dist_method="Distance",n_permutations="Permutations",seed="Graine",
+                  num.trees="Arbres",min.node.size="Taille minimale des nœuds",treetype="Type de forêt",
+                  scaling_method="Mise à l’échelle",VIP_score_threshold="Seuil VIP",train_fraction="Fraction d’apprentissage",
+                  n_resamples="Répétitions",n_valid="Répétitions valides",n_workers="Processus",valeur="Valeur exportée",
+                  skipped_batches="Lots sans correction",skip_reason="Motif de l’omission",
+                  clustering_method_rows="Agrégation des lignes",clustering_method_columns="Agrégation des colonnes",
+                  clustering_distance_rows="Distance entre lignes",clustering_distance_columns="Distance entre colonnes")
+    # Les vecteurs de mise à l'échelle et les listes d'échantillons ne sont pas publiés.
+    compact_params <- function(x) {
+      if (!is.list(x) || !length(x)) return(NULL)
+      omit <- c("blank_names","blank_samples","qc_samples","bio_samples_used",
+                "correlation_sample_names","sampleGroups","adduct_table","step","eb_file","eb_mgf_file",
+                "gnps_file","do_annotation","mass_error_formula","column_order","top_annotation")
+      vals <- list()
+      for (k in setdiff(names(x),omit)) {
+        a1 <- x[[k]]
+        if (k %in% c("center","scale") && !is.logical(a1)) next
+        if (is.list(a1) && !is.data.frame(a1)) {
+          if (k %in% c("summary","parameters","normality","feature_fit_counts","instrument_res","annotation_windows"))
+            vals <- c(vals,compact_params(a1))
+        } else if (is.atomic(a1) && length(a1)<=4L && ok(a1)) {
+          nm <- if (k %in% names(names_fr)) names_fr[[k]] else k
+          vals[[nm]] <- setting(a1)
+        }
+      }
+      vals
+    }
+    # Conserver la valeur exacte sélectionnée dans perform_data_scaling().
+    setting <- function(x) {
+      if (!is.character(x)) return(x)
+      methods <- c(autoscaling="Autoscaling",paretoscaling="Pareto Scaling",robustscaling="Robust Scaling")
+      key <- tolower(gsub("[ _-]","",x))
+      out <- fr(x)
+      m <- key %in% names(methods)
+      out[m] <- unname(methods[key[m]])
+      out
+    }
+    parameters <- function(z, topic="") {
+      if (!length(z)) return(invisible(NULL))
+      observed <- c("date","n_features","n_pairs_tested","n_duplicates","n_isotopes","n_compounds","n_merged_rows",
+                    "n_samples","n_qc","n_blanks","n_features_input","n_features_kept","n_features_removed",
+                    "n_values_forced_to_zero","median_rCV_before_per_feature","median_rCV_after_per_feature",
+                    "n_valid","valeur","skipped_batches","skip_reason","non_normal_prop","n_tested","n_not_testable",
+                    "spline","linear","uncorrected")
+      is_result <- names(z) %in% c(observed,unname(names_fr[observed]))
+      head_label <- function(n) if (nzchar(topic)) paste(n,topic,sep="  ·  ") else n
+      fields(z[!is_result],head_label("Paramètres"),TRUE)
+      fields(z[is_result],head_label("Résultats"))
+    }
+    method_list <- function(x, show_title = TRUE) {
+      if (!opt$details) return(invisible(NULL))
+      for (f in names(x)) {
+        v <- compact_params(x[[f]])
+        if (!length(v)) next
+        key <- gsub("-","_",tools::file_path_sans_ext(basename(f)),fixed=TRUE)
+        topic <- if (!show_title) "" else if (key %in% names(labels)) labels[[key]] else
+          gsub("_"," ",sub("_(params?|parameters|methods)$","",key,ignore.case=TRUE),fixed=TRUE)
+        parameters(v,topic)
+      }
+    }
+    # Les titres décrivent le tracé exporté. Les chemins restent réservés aux annexes.
+    titles <- c(
+      Quality_Control_Pre_processing="Contrôle Qualité basé sur l'intensité totale",
+      Quality_Control_Standards="Contrôle qualité des standards internes selon l’ordre d’injection",
+      Quality_Control_After_norma="Contrôle qualité basé sur l’intensité totale après normalisation",
+      Boxplot_Outlier_Filter="Distribution des intensités totales par échantillon",
+      Lollipop_Intensity_per_Sample="Échantillons classés par intensité totale",
+      PCA_Sample_Overview="ACP des échantillons après transformation log1p et centrage, sans réduction",
+      Imputation_distribution="Distribution des intensités avant et après imputation",
+      LOESS_compar_plot_QC="Intensité totale des QC avant et après correction par LOESS",
+      tGAM_compar_plot_QC="Intensité totale des QC avant et après correction par tGAM",
+      Boxplot="Distribution des intensités totales avant et après normalisation",
+      QC_drift="Dérive du signal selon l’ordre d’injection avant et après normalisation",
+      rCV="Comparaison des rCV des features avant et après normalisation",
+      rCV_hist="Distribution des rCV avant et après normalisation",
+      skew_kurto_plot="Asymétrie et aplatissement des distributions après transformation logarithmique",
+      PCA_QC="ACP de contrôle après mise à l’échelle")
+    figure_title <- function(f,label,page,count) {
+      stem <- tools::file_path_sans_ext(basename(f))
+      folder <- basename(dirname(f))
+      clean_name <- function(x) trimws(gsub("[[:space:]_]+"," ",gsub("[.]pdf","",x,ignore.case=TRUE)))
+      suffix <- if (count>1L) paste0("  ·  page ",page," sur ",count) else ""
+      if (startsWith(f,"1_Pre-processing/") && grepl("^Standard_.+_Pre_Processing$",stem,ignore.case=TRUE)) {
+        name <- clean_name(sub("_Pre_Processing$","",sub("^Standard_","",stem,ignore.case=TRUE),ignore.case=TRUE))
+        if (count==3L) suffix <- paste0("  ·  ",c("Détection des pics","Alignement","Regroupement")[page])
+        ids <- if (length(figs[[f]]$panels)) figs[[f]]$panels[[page]]$standards
+        if (length(ids)) name <- clean_name(ids)
+        name <- gsub("(?<=[0-9]) (?=[0-9])",",",name,perl=TRUE)
+        name <- paste(gsub(" ","-",name,fixed=TRUE),collapse=" et ")
+        return(paste0(if (length(ids)>1L) "Standards internes " else "Standard interne ",name,suffix))
+      }
+      title <- if (startsWith(f,"2_Processing/") && stem %in% names(titles)) unname(titles[stem]) else {
+        custom <- clean_name(sub(" \\(RDS\\)$","",stem))
+        if (grepl("_Permutation_",stem,ignore.case=TRUE)) paste("Test de permutation du Q² interne",label,sep=" · ")
+        else if (folder=="Volcano_Plot") paste("Volcano plot",label,sep=" · ")
+        else if (folder=="HCPC") "Classification hiérarchique des échantillons sur composantes principales"
+        else if (grepl("^(PCA|O?PLS-DA|VIP_plot|VIP_heatmap|Heatmap)_",stem)) {
+          part <- strsplit(f,"/",fixed=TRUE)[[1L]]
+          axis <- if (length(part)>=4L) gsub(part[2],"",stem,fixed=TRUE) else stem
+          axis <- clean_name(sub("^(VIP_(plot|heatmap)|[^_]+)_","",axis))
+          if (nzchar(axis)) paste(label,axis,sep=" · ") else label
+        } else if (custom=="Figure" || !nzchar(custom)) label else custom
+      }
+      if (folder=="After_Normalization") title <- paste(title,"après normalisation",sep=" · ")
+      if (folder=="Before_Missing_Val_Filter") title <- paste(title,"avant filtrage des valeurs manquantes",sep=" · ")
+      paste0(clean_name(title),suffix)
+    }
+    # Le PDF d'origine est importé comme contenu vectoriel, page par page, sans rognage.
+    show_files <- function(files, label, comment_text=NULL) {
+      # Rapprocher les deux vues paysage avant le classement vertical.
+      if (all(c("PCA_Sample_Overview.pdf","Boxplot_Outlier_Filter.pdf","Lollipop_Intensity_per_Sample.pdf") %in% basename(files)))
+        files <- files[order(basename(files)=="Lollipop_Intensity_per_Sample.pdf")]
+      for (f in files) {
+        obj <- figs[[f]]
+        if (!length(obj)) next
+        for (page in seq_len(obj$pages)) {
+          title <- figure_title(f,label,page,obj$pages)
+          if (native) {
+            add("figure",if (length(obj$panels)) obj$panels[[page]],
+                file=if (!length(obj$panels)) obj$file[page],title=title)
+            if (opt$comments && ok(comment_text)) hint(comment_text)
+            next
+          }
+          height <- if (startsWith(basename(f),"Lollipop_")) ".87" else if (obj$pages==3L &&
+                                                                            startsWith(basename(f),"Standard_")) ".265" else ".423"
+          tex("\\par\\noindent\\begin{minipage}{\\linewidth}\\centering",
+              "\\includegraphics[page=",page,",width=\\linewidth,height=",height,"\\textheight,keepaspectratio]{",obj$file,"}",
+              "\\par\\vspace{3pt}\\raggedright\\figtext{",escape(title),"}")
+          if (opt$comments && ok(comment_text)) hint(comment_text)
+          tex("\\end{minipage}\\par\\vspace{2mm}")
+        }
+      }
+    }
+    all_figs <- names(figs) %or% character()
+    pre_j <- methods[related(names(methods),1)]
+    order_pre <- match(tools::file_path_sans_ext(basename(names(pre_j) %or% character())), names(labels))
+    pre_j <- pre_j[order(order_pre)]
+    qc_j <- methods[related(names(methods),2)]
+    ann_j <- methods[related(names(methods),3)]
+    if (identical(method,"XCMS")) pre_j <- pre_j[!grepl("/Everything_Bagel/",names(pre_j),fixed=TRUE)]
+    if (identical(method,"GNPS2 Everything Bagel")) pre_j <- pre_j[grepl("/Everything_Bagel/",names(pre_j),fixed=TRUE)]
+    qc_steps <- c("Standards internes et intensités totales","Fenêtre de rétention","Filtrage sur les blancs",
+                  "Exclusion d’échantillons","Filtrage des valeurs manquantes","Imputation et validation",
+                  "CV permissif sur les contrôles","Correction de la dérive au sein des lots","Normalisation",
+                  "CV strict après normalisation","Transformation des intensités","Mise à l’échelle et ACP de contrôle")
+    qc_desc <- c("Les standards et les intensités totales servent à suivre le signal au fil des injections.",
+                 "La fenêtre temporelle délimite les signaux chromatographiques retenus.",
+                 "Le rapport au blanc renseigne sur la contribution du bruit de fond.",
+                 "Les exclusions portent sur des échantillons. Un même identifiant est compté une seule fois.",
+                 "La sélection porte sur la fréquence de détection des features.",
+                 "Les diagnostics enregistrés comparent les distributions avant et après imputation.",
+                 "Le premier filtre de variabilité s’applique aux contrôles qualité avant correction.",
+                 "Le modèle tGAM utilise les injections de contrôle pour estimer la dérive au sein des lots.",
+                 "La normalisation ajuste les intensités pour faciliter la comparaison des échantillons.",
+                 "Le second filtre évalue la variabilité résiduelle au sein des contrôles qualité.",
+                 "La transformation appliquée par ce pipeline utilise le logarithme en base 10.",
+                 "L’ACP de contrôle situe les échantillons biologiques et les contrôles après mise à l’échelle.")
+    qc_figs <- related(all_figs,2)
+    if (!is.null(method) && method=="GNPS2 Everything Bagel") pre_figs <- character() else pre_figs <- related(all_figs,1)
+    qc_csv <- list.files(proc, "\\.csv$",recursive=TRUE)
+    step_files <- function(files,j) files[startsWith(files,sprintf("%s/%02d_",dirs[2],j))]
+    signal_label <- c(In_house_name="Interne",GNPS_name="GNPS2",Compound_Discoverer_name="Compound Discoverer")
+    allkeys <- c("global_univariate","exploratory")
+    label_tech <- c(PCA="Analyse en composantes principales", HCPC="Classification hiérarchique",
+                    Heatmap="Carte de chaleur", `PLS-DA`="PLS-DA", `OPLS-DA`="OPLS-DA",
+                    Random_Forest="Forêt aléatoire",VIP_plots="Importance des variables",
+                    VIP_heatmap="Carte de chaleur des VIP")
+    # Une valeur manquante est distinguée d'un test sans signal retenu.
+    sig_fr <- c(Increase="Hausse",Decrease="Baisse",Non_Significant="Non retenu")
+    sign_label <- function(v) {
+      v <- as.character(v)
+      sel <- v %in% names(sig_fr)
+      v[sel] <- sig_fr[v[sel]]
+      v
+    }
+    vtable <- function(v, exploratory) {
+      text(if (exploratory) "Analyse exploratoire après présélection VIP. La correction de Benjamini-Hochberg porte sur le sous-ensemble testé. Ces résultats requièrent une validation indépendante."
+           else "La correction de Benjamini-Hochberg porte sur l’ensemble des variables testées dans l’analyse globale.")
+      if (is.null(v)) return(invisible(NULL))
+      test <- gsub("Linear Mixed Model (+ time covariate)","Modèle mixte avec covariable temporelle",v$test,fixed=TRUE)
+      test <- gsub("Linear Mixed Model","Modèle linéaire mixte",test,fixed=TRUE)
+      pairs(list("Test"=test,"Variables testées"=v$n,"Hausses"=v$up,"Baisses"=v$down))
+      if (ok(v$up) && v$up==0 && v$down==0)
+        hint("Aucune variable n’est classée en hausse ou en baisse par les seuils enregistrés.")
+      vtab <- v$tab
+      if ("Significance" %in% names(vtab)) vtab$Significance <- sign_label(vtab$Significance)
+      subset_tab(vtab,c(feature="Variable",logFC="log10(FC)",p.value="p brute",padj="p ajustée",Significance="Classe"))
+    }
+    comparisons <- function(sel) {
+      text("Lecture descriptive par hypothèse. Les groupes, matrices et populations peuvent différer. Les valeurs sont reprises sans classement entre études.")
+      tab(do.call(rbind,lapply(names(sel),function(h) {
+        z <- sel[[h]]
+        data("Hypothèse"=h,"Groupes"=one(group_text(z)),"Matrice"=one(mat_label(z$info$matrix_choice)),
+             "p PERMANOVA"=format_perm_p(one(z$perm$p_value)),"Erreur OOB"=one(z$oob))
+      })),c(1.6,1.4,1.35,1,1),small=TRUE)
+      perf <- do.call(rbind,lapply(names(sel),function(h) {
+        z <- sel[[h]]
+        do.call(rbind,lapply(names(z$models),function(k) {
+          m <- z$models[[k]]
+          data("Hypothèse"=h,"Modèle"=k,"R²Y"=m$y,"Q²"=m$q,"p permutation"=format_perm_p(m$p),
+               "BA moyenne"=one(m$cv$BA_mean),"Premier VIP retenu"=if (m$thresholded) short(one(m$vip$feature),48) else NA)
+        }))
+      }))
+      if (nrow1(perf)) {
+        wide <- nrow(perf)>6L || any(nchar(perf$Hypothèse)>45L)
+        if (wide) tex("\\begin{landscape}")
+        tab(perf,c(1.5,1.1,.8,.8,1.2,1.1,1.8),"Modèles et variables d’intérêt",TRUE)
+        hint("BA désigne l’exactitude équilibrée sur les jeux de test. L’ordre des VIP est celui des exports.")
+        if (wide) tex("\\end{landscape}")
+      }
+    }
+    
+    # L'ordre est construit avant l'émission pour éviter un sommaire ou des chapitres vides.
+    detailed <- TRUE
+    toc <- length(items)+1L
+    if (native) add("toc") else
+      tex("\\clearpage\\phantomsection\\pdfbookmark[1]{Sommaire}{sommaire}\\tableofcontents")
+    if (has("pre")) block("Prétraitement",{
+      if (ok(method)) {
+        parameters(list("Méthode"=method),"Prétraitement")
+        pairs(list("Features de la matrice initiale"=n_id(initial)))
+        text(if (method=="XCMS")
+          "Le parcours XCMS comprend la détection des pics, l’alignement, le regroupement et le remplissage des pics manquants. La matrice initiale correspond à l’export utilisé avant les filtres de traitement."
+          else "Les intensités proviennent de la table alignée de GNPS2 Everything Bagel.")
+        spectra <- if (method=="XCMS") file.path(pre,"MS2_export",c("output_MS2_spectra.mgf","output_MS2_spectra.msp"))
+        else file.path(pre,"Everything_Bagel","EB_consensus_mgf.mgf")
+        if (any(file.exists(spectra))) {
+          files <- spectra[file.exists(spectra) & file.size(spectra)>0]
+          if (length(files)) pairs(list("Fichiers de spectres MS/MS"=basename(files)))
+          else hint("L’export de spectres MS/MS est vide.")
+        }
+      }
+      method_list(pre_j)
+      if (opt$summaries && !identical(method,"GNPS2 Everything Bagel"))
+        subset_tab(read_tab(file.path(pre,"GapFillingPeak_summary.csv"),opt$n),
+                   c(feature="Feature",n_detected="Pics détectés",n_filled="Pics remplis",
+                     ratio_detected_to_filled="Rapport des intensités médianes"),"Remplissage des pics")
+      if (length(pre_figs)) {
+        subhead("Suivi des standards internes")
+        show_files(pre_figs,"Standard interne")
+      }
+    },1L)
+    
+    if (has("qc")) block("Traitement et contrôle qualité",{
+      if (opt$summaries && nrow(flow)) {
+        subhead("Suivi des features")
+        tab(data("Étape"=flow$step,"Restantes"=flow$n,"Retirées"=flow$removed,
+                 "Conservées"=pct(flow$pct)), c(2.4,1,1,1.2))
+        hint("Les retraits sont mesurés entre deux exports disponibles et comparables. Les pourcentages utilisent la matrice initiale. Un tiret indique une valeur indisponible ou sans objet.")
+      }
+      if (!has("overview")) show_flow()
+      # L'intensité totale et les exclusions sont examinées à deux moments distincts.
+      for (pass in c(2,3,1,4,5,6,7,8,9,10,-1,-4,11,12)) {
+        j <- abs(pass)
+        jj <- qc_j[step_files(names(qc_j),j)]
+        pp <- step_files(qc_figs,j)
+        ff <- qc_csv[startsWith(qc_csv,sprintf("%02d_",j))]
+        stage <- qc_steps[j]
+        if (j %in% c(1,4)) {
+          pick <- function(x) grepl("After_norma|After_Normalization",x) == (pass<0)
+          jj <- jj[pick(names(jj))]
+          pp <- pp[pick(pp)]
+          ff <- ff[pick(ff)]
+          if (pass<0) stage <- if (j==1) "Intensités totales après normalisation" else
+            "Exclusion d’échantillons après normalisation"
+        }
+        if (!length(c(jj,pp,ff))) next
+        if (j==11 && opt$details) {
+          if (native) add("reserve",60) else tex("\\Needspace{70mm}")
+        }
+        subhead(stage)
+        if (j==11 && opt$details) {
+          parameters(list("Transformation"="Logarithme en base 10"))
+          # Les JSON donnent la proportion de rejets. Comme dans Shiny, afficher le complément.
+          groups <- c("BIO","QC")
+          files <- paste0("Propor_non_norma_after_data_transfo_",groups,".json")
+          keys <- gsub("-","_",basename(names(jj) %or% character()),fixed=TRUE)
+          if (any(keys %in% files)) {
+            non_rejected <- function(x) {
+              if (identical(x,"Not testable")) return("Non testable")
+              if (!is.numeric(x) || length(x)!=1L || !is.finite(x) || x<0 || x>1) return("–")
+              paste0(formatC(100*(1-x),format="f",digits=2,decimal.mark=",")," %")
+            }
+            tests <- setNames(jj[match(files,keys)],groups)
+            tab(data(Indicateur="Features dont la normalité n’est pas rejetée",
+                     BIO=non_rejected(tests$BIO$valeur),QC=non_rejected(tests$QC$valeur)),
+                c(3.6,1,1),"Normalité des intensités après transformation logarithmique")
+            hint("Pourcentages parmi les features testables de chaque groupe. Shapiro-Wilk, p ajustée (FDR) > 0,05.")
+            jj <- jj[!keys %in% files]
+          }
+        } else text(if (pass == -1) "Le contrôle porte sur les intensités totales après le filtre strict." else qc_desc[j])
+        if (j==4) pairs(list("Échantillons exclus à cette étape"=out_count(excluded[pick(names(excluded))])))
+        if (j==12) {
+          pairs(as.list(qc_counts))
+          pairs(list("PERMANOVA de contrôle · F"=qc_perm$f_value,"R²"=qc_perm$r_squared,"p"=format_perm_p(qc_perm$p_value)))
+        }
+        if (j==12) jj <- jj[order(basename(names(jj))!="Scaling_params.json")]
+        method_list(jj,length(jj)>1L)
+        if (pass==1 && length(jj) && opt$details && "Quality_Control_Pre_processing_params.json" %in% basename(names(jj)) &&
+            !"Quality_Control_After_norma_params.json" %in% basename(names(qc_j)))
+          hint("Un seul fichier de paramètres d’intensité est archivé. Il peut correspondre au dernier passage.")
+        if (j==6) show_files(pp,stage)
+        if (j==6 && opt$summaries)
+          subset_tab(read_tab(file.path(proc,"06_Missing_Value_Imputation/Imputation_validation_results.csv"),opt$n),
+                     c(Feature="Feature",Log2_Median_before="Médiane initiale (log2)",
+                       Log2_Median_after="Médiane finale (log2)",Log2_FC="log2(FC)",IQR_Ratio="Rapport des écarts interquartiles"),
+                     "Validation de l’imputation")
+        if (j==3) comment("Le filtre sur les blancs a conservé ",blank$n_features_kept,
+                          " features sur ",blank$n_features_input,".")
+        if (j==8 && !ok(drift$skip_reason)) comment("Le rCV médian enregistré passe de ",drift$median_rCV_before_per_feature,
+                                                    " à ",drift$median_rCV_after_per_feature," après correction.")
+        if (j!=6) show_files(pp,stage)
+      }
+    },1L)
+    
+    if (has("ann")) block("Annotation des features",{
+      if (!has("overview") && is.null(hit)) show_ann()
+      if (!is.null(hit)) {
+        annotation_panel(length(final),length(hit),coverage,n_id(multi),lengths(by_source))
+        text("Chaque identifiant natif intervient une fois dans la couverture globale. Une correspondance dans plusieurs bibliothèques ne garantit pas la concordance des noms proposés.")
+      }
+      method_list(ann_j)
+      if (opt$summaries && nrow1(a)) {
+        cols <- intersect(names(src),names(a))
+        if (length(cols)) {
+          rows <- Reduce("|",lapply(a[cols],valid))
+          subset_tab(unique(a[rows,c("feature_id",cols),drop=FALSE]),
+                     c(feature_id="ID natif",signal_label),"Propositions par source")
+        }
+      }
+      show_files(related(all_figs,3),"Annotation")
+      if (!length(by_source) && !length(ann_j) && !length(related(all_figs,3)) && is.null(hit))
+        hint("Les exports sélectionnés ne documentent pas de couverture par bibliothèque.")
+    },1L)
+    
+    if (has("stats")) for (h in names(hyp)) block(paste("Hypothèse",h,sep=" · "),{
+      z <- hyp[[h]]
+      files_h <- related(all_figs,4:5,h)
+      family <- function(type) files_h[vapply(strsplit(files_h,"/",fixed=TRUE),
+                                              function(v) v[3] %in% type,logical(1))]
+      pairs(list("Colonne"=z$info$hypo_name,"Matrice"=mat_label(z$info$matrix_choice),
+                 "Groupes dans l’ACP"=group_text(z)))
+      if (!ok(z$info$matrix_choice)) hint("La matrice statistique choisie n’est pas consignée dans cet export.")
+      block("Analyse en composantes principales",{
+        if (opt$details) parameters(compact_params(z$pca_args),"ACP")
+        if (length(z$axes)) pairs(c(list("Part de variance expliquée"="par axe"),as.list(z$axes)))
+        pairs(list("PERMANOVA · F"=z$perm$f_value,"R² de la PERMANOVA"=z$perm$r_squared,"p"=format_perm_p(z$perm$p_value)))
+        show_files(family("PCA"),"Projection de l’ACP")
+        comment("La PERMANOVA sur les scores de l’ACP donne R² = ",z$perm$r_squared," et ",format_perm_p(z$perm$p_value,label=TRUE),".")
+      })
+      block("Classification et carte de chaleur",{
+        if (opt$details) {
+          parameters(compact_params(z$hc),"Classification")
+          if (is.list(z$heat)) parameters(compact_params(z$heat[intersect(names(z$heat),names(names_fr))]),"Carte de chaleur")
+        }
+        for (k in c("HCPC","Heatmap")) show_files(family(k),label_tech[[k]])
+      })
+      for (k in c("PLS-DA","OPLS-DA")) block(k,{
+        m <- z$models[[k]]
+        if (length(m)) {
+          pairs(list("R²X"=m$x,"R²Y"=m$y,"Q² interne"=m$q,"p de permutation"=format_perm_p(m$p)))
+          if (length(m$cv)) {
+            minor("Validation par partitions répétées et stratifiées")
+            pairs(list("Exactitude équilibrée moyenne"=m$cv$BA_mean,"Médiane"=m$cv$BA_median,
+                       "Écart type"=m$cv$BA_sd,"Partitions valides"=m$cv$n_valid,"Total"=m$cv$n_resamples))
+          }
+          if (opt$details) parameters(compact_params(m$args[intersect(names(m$args),names(names_fr))]),k)
+        }
+        show_files(family(k),k)
+        if (length(m)) {
+          comment("Le modèle ",k," présente un R²Y de ",m$y," et un Q² interne de ",m$q,".")
+          if (m$no_vip) hint("Aucune variable retenue au seuil VIP enregistré.")
+          subset_tab(m$vip,c(feature="Variable",vip_score="Score VIP",vip_stability_pct="Stabilité (%)"),
+                     if (m$thresholded) "Variables retenues selon le seuil VIP" else "Scores VIP disponibles")
+        }
+      })
+      if ("OPLSDA" %in% z$skipped) hint("L’archive indique que l’OPLS-DA n’a pas été réalisée.")
+      if (!length(z$models[["OPLS-DA"]]) && length(z$groups)>2)
+        hint("L’OPLS-DA et l’analyse univariée du pipeline sont réservées aux hypothèses à deux groupes.")
+      block("Forêt aléatoire",{
+        if (opt$details) parameters(compact_params(z$rfargs),"Forêt aléatoire")
+        pairs(list("Erreur hors sac (OOB)"=z$oob))
+        if (length(z$mat) && length(dim(z$mat))==2L && all(dim(z$mat)>0)) {
+          cm <- as.matrix(z$mat)
+          if (ncol(cm)>6) {
+            df <- as.data.frame(as.table(cm),stringsAsFactors=FALSE)
+            names(df) <- c("Classe réelle","Classe prédite","Effectif")
+          } else df <- data("Classe réelle"=rownames(cm) %or% seq_len(nrow(cm)),cm)
+          tab(df,title="Matrice de confusion · colonnes prédites",small=TRUE)
+        }
+        subset_tab(z$imp,c(feature="Variable",RF_Importance="Importance"),"Importance des variables")
+        show_files(family("Random_Forest"),"Forêt aléatoire")
+        comment("L’erreur hors sac enregistrée est de ",z$oob,".")
+      })
+      vul <- family("Volcano_Plot")
+      if (length(z$thresholds) || length(z$volc) || length(vul)) {
+        subhead("Comparaison univariée")
+        vt <- z$thresholds
+        parameters(list("Groupe comparé"=vt$comp_group,"Référence"=vt$ref_group,
+                        "Seuil de p ajustée"=vt$pval_thresh,"Seuil de |log10(FC)|"=vt$logfc_thresh,
+                        "Appariement"=vt$is_paired,"Covariable temporelle"=vt$use_longitudinal))
+        for (key in allkeys) {
+          these <- vul[grepl(key,basename(vul),fixed=TRUE)]
+          if (is.null(z$volc[[key]]) && !length(these)) next
+          title <- if (key=="exploratory") "Analyse exploratoire après présélection VIP" else "Analyse globale"
+          minor(title)
+          show_files(these,title)
+          vtable(z$volc[[key]],key=="exploratory")
+        }
+        uncategorized <- vul[!grepl("global_univariate|exploratory",basename(vul))]
+        show_files(uncategorized,"Comparaison univariée · stratégie non indiquée dans le nom")
+      } else if ("VOLCANO" %in% z$skipped) hint("L’archive indique que l’analyse univariée n’a pas été réalisée.")
+      else if (length(z$groups)==2) hint("Aucun résultat univarié exploitable n’est disponible pour cette hypothèse.")
+      for (k in c("VIP_plots","VIP_heatmap"))
+        block(label_tech[[k]],show_files(family(k),label_tech[[k]]))
+      if (opt$summaries && nrow1(z$cross)) block("Rapprochement des méthodes",{
+        v <- z$cross
+        if ("Volcano_Significance" %in% names(v)) v$Volcano_Significance <- sign_label(v$Volcano_Significance)
+        subset_tab(v,c(feature="Variable",rank_PLSDA="Rang PLS",rank_OPLSDA="Rang OPLS",
+                       rank_RF="Rang RF",median_rank="Rang médian",logFC="log10(FC)",Volcano_Significance="Classe globale"))
+      })
+      show_files(setdiff(files_h,c(family(names(label_tech)),vul)),"Figure complémentaire")
+    },1L)
+    
+    if (has("compare") && opt$summaries && length(hyp)>1)
+      block("Synthèse inter-hypothèses",comparisons(hyp),1L)
+    if (opt$annex) block("Annexes et traçabilité",{
+      if (length(ids_ok)) {
+        subhead("Matrices utilisées pour les dénombrements")
+        tab(data("Étape"=names(ids_ok),"Fichier source"=basename(stages[names(ids_ok)])),c(1,2))
+      }
+      if (length(excluded) && opt$counts) {
+        ex <- unique(do.call(rbind,excluded))
+        if (nrow(ex)==1L) pairs(list("Échantillons exclus"=ex$Sample)) else
+          subset_tab(ex,c(Sample="Identifiant"),"Échantillons exclus")
+      }
+      if (length(hyp)) {
+        subhead("Archives statistiques")
+        for (h in names(hyp)) {
+          minor(basename(spec$rds[[h]]))
+          pairs(hyp[[h]]$info$versions)
+          if (opt$details) method_list(params_for(related(json_files,4:5,h)))
+        }
+      }
+      if (length(methods)) {
+        subhead("Paramètres de préparation")
+        if (!opt$details) hint("Le détail des paramètres a été désactivé.")
+        tab(data("Fichiers archivés sous Results/Parameters"=names(methods)))
+      }
+    },1L)
+    if (length(notes)) {
+      chapter("Observations sur les sources")
+      for (msg in notes) text(msg)
+      if (length(external)) tab(data("Chemin relatif dans Results/Charts"=external))
+    }
+    if (length(items)==toc) {
+      items[[toc]] <- NULL
+      if (!has("overview")) stop("Les sections choisies ne contiennent aucun résultat exploitable.")
+    }
+    if (native) {
+      if (length(external)) message("PDF cités dans le rapport et conservés dans Results/Charts : ", length(external))
+      return(render_r(items, opt))
+    }
+    lines <- vapply(items, function(x) x$value, "")
+    writeLines(enc2utf8(c(header,lines,"\\end{document}")),"Rapport.tex",useBytes=TRUE)
+  }
+  
+  # Mise en page A4 avec R seul. Les coordonnées sont exprimées en millimètres.
+  render_r <- function(items,opt) {
+    device <- if (cairo) grDevices::cairo_pdf else grDevices::pdf
+    background <- if (is.null(book)) "Rapport_R.pdf" else "fond.pdf"
+    device(background,width=210/25.4,height=297/25.4,pointsize=10,onefile=TRUE)
+    id <- grDevices::dev.cur()
+    on.exit(grDevices::dev.off(id))
+    ink <- "#1A2C42"; blue <- "#205DA9"; accent <- "#2C7BE5"
+    pale <- "#F4F6F9"; line <- "#CDDAEA"; muted <- "#50677F"
+    mm <- function(x) grid::unit(x,"mm")
+    pages <- list()
+    page <- 0L
+    y <- 0
+    add <- function(g) {
+      pages[[page]][[length(pages[[page]])+1L]] <<- g
+      invisible(NULL)
+    }
+    label <- function(s,x,top,size=10,col=ink,bold=FALSE,align="left") {
+      add(grid::textGrob(paste(s,collapse="\n"),mm(x),mm(297-top),just=c(align,"top"),
+                         gp=grid::gpar(fontsize=size,col=col,fontface=if (bold) "bold" else "plain",lineheight=1.1)))
+    }
+    box <- function(x,top,w,h,fill) {
+      if (w>0) add(grid::rectGrob(mm(x),mm(297-top),mm(w),mm(h),just=c("left","top"),
+                                  gp=grid::gpar(fill=fill,col=NA)))
+    }
+    start <- function() {
+      page <<- length(pages)+1L
+      pages[[page]] <<- list()
+      y <<- 26
+      if (page>1L) {
+        label(substr(clean(opt$study),1L,55L),20,12,8.5,muted)
+        label("LC-MS/MS",190,12,8.5,blue,TRUE,"right")
+        box(20,18,170,.25,line)
+        box(20,279,170,.25,line)
+        label("Métabolomique non ciblée",20,283,8.5,muted)
+        label(page,190,283,9,blue,TRUE,"right")
+      }
+    }
+    space <- function(h) if (y+h>274 && y>26) start()
+    advance <- function(h) y <<- y+h
+    para <- function(s,size=10,col=ink,bold=FALSE,gap=3,keep=0) {
+      lines <- wrap(s,168,size,bold)
+      h <- size*.485*length(lines)
+      space(h+keep)
+      label(lines,20,y,size,col,bold)
+      advance(h+gap)
+    }
+    title <- function(s) {
+      para(s,20,ink,TRUE,2,16)
+      box(20,y,28,1.1,accent)
+      advance(7)
+    }
+    draw_table <- function(z) {
+      w <- 170*z$widths
+      x <- c(20,20+utils::head(cumsum(w),-1))
+      mono <- detail && (names(z$value)[1]=="Fichiers archivés sous Results/Parameters" ||
+                           identical(names(z$value),c("Étape","Fichier source")))
+      pt <- if (mono) 8.0 else if (z$small) 8.5 else if (detail) 9 else 9.5
+      row <- function(v,bold=FALSE) Map(function(a,b) wrap(a,b-4,pt,bold),v,w)
+      height <- function(cells) {
+        n <- max(lengths(cells))
+        if (detail) (if (mono) .61 else 2.55)+pt*.46*n else 3.8+pt*.49*n
+      }
+      paint <- function(cells,bold=FALSE) {
+        h <- height(cells)
+        if (bold) box(20,y,170,h,if (detail) sky else pale)
+        else if (detail && i%%2L==0L) box(20,y,170,h,"#F7F9FC")
+        for (j in seq_along(cells)) label(cells[[j]],x[j]+2,
+                                          y+if (!detail) 2 else if (mono) .8 else 1.3,pt,if (bold) blue else ink,bold)
+        advance(h)
+        box(20,y,170,.18,line)
+      }
+      header <- row(names(z$value),TRUE)
+      count <- length(z$value[[1]])
+      for (i in seq_len(count)) {
+        cells <- row(vapply(z$value,"[","",i))
+        keep <- if (detail && i<count && i %in% c(1L,count-1L)) height(row(vapply(z$value,"[","",i+1L))) else 0
+        if (i==1L || y+height(cells)+keep>274) {
+          space(height(header)+height(cells)+keep)
+          paint(header,TRUE)
+        }
+        paint(cells)
+      }
+      advance(if (detail) 2.5 else 4)
+    }
+    teal <- "#08766C"
+    mint <- "#E7F5F2"
+    sky <- "#EAF1FC"
+    # Deux couples libellé/valeur par ligne, ou un seul pour une valeur longue.
+    draw_fields <- function(z) {
+      v <- z$value
+      tone <- if (z$param) blue else teal
+      bg <- if (z$param) sky else mint
+      header <- function() {
+        if (!nzchar(z$heading)) return(invisible(NULL))
+        a <- wrap(z$heading,162,9,TRUE)
+        h <- 3.2+4.1*length(a)
+        box(20,y,170,h,bg)
+        box(20,y,1.1,h,tone)
+        label(a,23.5,y+1.6,9,tone,TRUE)
+        advance(h)
+      }
+      at <- 1L
+      while (at<=length(v)) {
+        wide <- nchar(v[at])>23L || at==length(v) || nchar(v[at+1L])>23L
+        cols <- if (wide) at else at:(at+1L)
+        w <- 170/length(cols)
+        split <- if (wide && (length(v)==1L || any(nchar(v)>23L))) 72 else 50
+        keys <- lapply(names(v)[cols],wrap,w=split-5,size=8.5)
+        val <- lapply(v[cols],wrap,w=w-split-5,size=8.6,bold=TRUE)
+        h <- 2.45+4.05*max(lengths(keys),lengths(val))
+        hh <- if (nzchar(z$heading)) 3.2+4.1*length(wrap(z$heading,162,9,TRUE)) else 0
+        if (at==1L || y+h>274) {
+          space(hh+h+if (at==1L && length(cols)<length(v)) 6.5 else 0)
+          header()
+        }
+        for (i in seq_along(cols)) {
+          x <- 20+(i-1L)*w
+          if (i>1L) box(x,y+.9,.2,h-1.8,line)
+          label(keys[[i]],x+2.6,y+1.35,8.5,muted)
+          label(val[[i]],x+split,y+1.3,8.6,ink,TRUE)
+        }
+        advance(h)
+        box(20,y,170,.15,line)
+        at <- at+length(cols)
+      }
+      advance(3)
+    }
+    draw_annotation <- function(z) {
+      rate <- z$rate
+      v <- z$value
+      src <- z$sources
+      has_rate <- length(rate)>0 && is.finite(rate)
+      space(43+if (length(src)) 20 else 0)
+      left <- if (has_rate) 42 else 0
+      if (has_rate) {
+        box(20,y,left,24,"#143D6B")
+        label(paste0(formatC(rate,format="f",digits=1,decimal.mark=",")," %"),23,y+3,17,"white",TRUE)
+        label("Taux de couverture",23,y+15,8.2,"#D8E9FC")
+      }
+      w <- (170-left)/length(v)
+      for (i in seq_along(v)) {
+        x <- 20+left+(i-1L)*w
+        box(x,y,w,24,if (i==2L) mint else pale)
+        if (i>1L) box(x,y+3,.22,18,line)
+        label(v[[i]],x+2.7,y+3,16,if (i==2L) teal else ink,TRUE)
+        label(wrap(names(v)[i],w-4,8.2),x+2.7,y+14,8.2,muted)
+      }
+      advance(25.3)
+      if (has_rate) {
+        box(20,y,170,2.4,"#D7E2EE")
+        box(20,y,170*rate/100,2.4,teal)
+        advance(5.5)
+      }
+      if (length(src)) {
+        w <- 173/length(src)
+        for (i in seq_along(src)) {
+          x <- 20+(i-1L)*w
+          box(x,y,w-3,13.4,sky)
+          label(names(src)[i],x+2.4,y+4.8,8.4,ink)
+          label(src[i],x+w-5.8,y+3.1,12,blue,TRUE,"right")
+        }
+        advance(16.5)
+      }
+      advance(1)
+    }
+    # Un titre et sa figure sont indivisibles. Les planches consécutives
+    # partagent la hauteur disponible sans déformer les axes ni rogner le PDF.
+    draw_figures <- function(run) {
+      panels <- lapply(run,function(z) {
+        p <- z$value
+        dims <- if (!is.null(z$file)) dim(read_image(z$file))
+        ratio <- if (length(dims)) dims[2]/dims[1] else p$w/p$h
+        lines <- wrap(z$title,143,9.5,TRUE)
+        list(panel=p,file=z$file,ratio=ratio,lines=lines,head=7.6+4.3*length(lines),
+             height=min(170/ratio,231))
+      })
+      while (length(panels)) {
+        max_n <- min(3L,length(panels))
+        top <- vapply(panels[seq_len(max_n)],function(z) z$head,0)
+        h <- vapply(panels[seq_len(max_n)],function(z) z$height,0)
+        target <- (274-y-cumsum(top))/cumsum(h)
+        if (target[1L]<.67 && y>26) {
+          start()
+          next
+        }
+        n <- max(1L,which(target>=.74))
+        scale <- min(1,target[n])
+        for (i in seq_len(n)) {
+          p <- panels[[i]]
+          fig <<- fig+1L
+          box(20,y,21,6.3,blue)
+          label(paste("Figure",fig),30.5,y+1.4,8.1,"white",TRUE,"centre")
+          label(p$lines,44,y+1,9.5,ink,TRUE)
+          advance(p$head-3.1)
+          ph <- scale*p$height
+          pw <- ph*p$ratio
+          add(list(panel=p$panel,file=p$file,w=pw,h=ph,x=105-pw/2,top=y))
+          advance(ph+3.1)
+        }
+        panels <- panels[-seq_len(n)]
+      }
+    }
+    read_image <- function(file) {
+      if (grepl("[.]png$",file,ignore.case=TRUE)) png::readPNG(file,native=TRUE)
+      else jpeg::readJPEG(file,native=TRUE)
+    }
+    place_panel <- function(panel,logo=FALSE) {
+      ratio <- panel$w/panel$h
+      w <- if (logo) min(51,17*ratio) else min(170,178*ratio)
+      h <- w/ratio
+      space(h+18)
+      add(list(panel=panel,w=w,h=h,x=if (logo) 20 else 105-w/2,top=y))
+      advance(h+2)
+    }
+    image <- function(file,logo=FALSE) {
+      dims <- tryCatch(dim(read_image(file)),error=function(e) NULL)
+      if (!length(dims)) {
+        message("Image ignorée : ",basename(file))
+        return(invisible(NULL))
+      }
+      ratio <- dims[2]/dims[1]
+      w <- if (logo) min(51,17*ratio) else min(170,178*ratio)
+      h <- w/ratio
+      space(h+18)
+      # Les images sont relues à l'impression pour ne pas toutes les conserver en mémoire.
+      add(list(file=file,w=w,h=h,x=if (logo) 20 else 105-w/2,top=y))
+      advance(h+2)
+    }
+    start()
+    if (!is.null(opt$logo_panel)) place_panel(opt$logo_panel,TRUE)
+    if (nzchar(opt$logo)) image(opt$logo,TRUE)
+    y <- 49
+    para("MÉTABOLOMIQUE NON CIBLÉE    ·    LC-MS/MS",9,blue,TRUE)
+    box(20,y,170,.3,line)
+    advance(22)
+    para(substr(opt$title,1,135),28,ink,TRUE,4)
+    box(20,y,30,1.3,accent)
+    advance(8)
+    para(substr(opt$study,1,130),15,blue,TRUE)
+    para("Rapport d’analyse métabolomique LC-MS/MS",12)
+    if (nzchar(opt$description)) para(substr(opt$description,1,490),10,muted)
+    y <- max(y+5,231)
+    box(20,y,170,.3,line)
+    advance(6)
+    if (nzchar(opt$author)) para(substr(opt$author,1,115),11,ink,TRUE)
+    if (nzchar(opt$lab)) para(substr(opt$lab,1,130))
+    para(opt$date,9,muted)
+    
+    kind <- vapply(items,function(z) z$type,"")
+    index <- which(kind %in% c("chapter","subhead"))
+    if (length(index)>27L) index <- which(kind=="chapter")
+    per_page <- if (length(index)<=27L && sum(kind=="chapter")<=6L) 27L else 20L
+    menu <- list()
+    remember <- function(s,major) {
+      if (ii %in% index) menu[[length(menu)+1L]] <<- list(page=page,top=y,name=s,chapter=major,
+                                                          num=if (major) as.character(section) else paste(section,sub,sep="."))
+    }
+    section <- sub <- fig <- 0L
+    toc <- integer()
+    detail <- FALSE
+    skip <- 0L
+    for (ii in seq_along(items)) {
+      if (ii<=skip) next
+      z <- items[[ii]]
+      s <- z$value
+      switch(z$type,
+             overview={
+               start()
+               para(sprintf("SYNTHÈSE    /    %02d",z$index),9,blue,TRUE)
+               title(s)
+             },
+             toc={
+               for (i in seq_len(ceiling(length(index)/per_page))) {
+                 start()
+                 toc <- c(toc,page)
+               }
+             },
+             chapter={
+               detail <- TRUE
+               if (section==0L || y>145 && (s!="Observations sur les sources" || y>234)) start() else advance(3)
+               section <- section+1L
+               sub <- 0L
+               remember(s,TRUE)
+               title(paste(section,s,sep="   "))
+             },
+             reserve=space(s),
+             subhead={
+               sub <- sub+1L
+               lines <- wrap(paste0(section,".",sub,"   ",s),168,13,TRUE)
+               next_plot <- ii<length(items) && kind[ii+1L]=="figure"
+               space((if (next_plot) 109 else 33)+6.5*length(lines))
+               advance(2.3)
+               remember(s,FALSE)
+               para(paste0(section,".",sub,"   ",s),13,blue,TRUE,2,23)
+             },
+             fields={
+               if (z$param && ii<length(items)) {
+                 after <- items[[ii+1L]]
+                 if (after$type=="fields" && !after$param &&
+                     startsWith(after$heading,"Résultats") && length(s)<=6L)
+                   space(21+6.5*(ceiling(length(s)/2)+ceiling(length(after$value)/2)))
+                 if (after$type=="figure" && !is.null(after$value) && y>188 &&
+                     after$value$w/after$value$h<1.3) space(90)
+               }
+               draw_fields(z)
+             },
+             annotation=draw_annotation(z),
+             figure={
+               skip <- ii
+               while (skip<length(items) && kind[skip+1L]=="figure") skip <- skip+1L
+               draw_figures(items[ii:skip])
+             },
+             study=para(s,14,ink,TRUE),
+             text=para(s),
+             hint=para(s,9,muted),
+             minor={advance(2); para(s,10.5,blue,TRUE,2,21)},
+             pairs=para(s,9.5,ink),
+             table=draw_table(z),
+             panel={
+               tab <- s()
+               space(tab$height)
+               tab$grob$vp <- grid::viewport(x=mm(20),y=mm(297-y),width=mm(170),height=mm(tab$height),
+                                             just=c("left","top"))
+               add(tab$grob)
+               advance(tab$height+3)
+             },
+             tiles={
+               w <- 173/z$k
+               counted <- !is.null(z$counts)
+               for (a in seq(1L,length(s),by=z$k)) {
+                 ix <- a:min(a+z$k-1L,length(s))
+                 pad <- 4
+                 if (counted) {
+                   widths <- graphics::strwidth(as.character(z$counts[ix]),"inches",cex=1.3,font=2)
+                   pad <- 7+25.4*max(widths)
+                 }
+                 lines <- lapply(s[ix],wrap,w=w-pad-6,size=10,bold=!counted)
+                 h <- 6.5+4.5*max(lengths(lines))
+                 space(h+3)
+                 for (j in seq_along(ix)) {
+                   x <- 20+(j-1L)*w
+                   box(x,y,w-3,h,if (counted) pale else sky)
+                   box(x,y,1,h,accent)
+                   if (counted) label(z$counts[ix[j]],x+4,y+h/2-2.5,13,blue,TRUE)
+                   label(lines[[j]],x+pad,y+h/2-2.25*length(lines[[j]])+.4,10,ink,!counted)
+                 }
+                 advance(h+3)
+               }
+             },
+             cards={
+               w <- 173/z$k
+               for (i in seq_along(s)) {
+                 if ((i-1L)%%z$k==0L) space(24)
+                 x <- 20+(i-1L)%%z$k*w
+                 box(x,y,w-3,21,pale)
+                 label(s[i],x+3,y+3,15,blue,TRUE)
+                 label(wrap(names(s)[i],w-8,8),x+3,y+12,8,muted)
+                 if (i%%z$k==0L || i==length(s)) advance(24)
+               }
+             },
+             plot={
+               space(z$height+14)
+               add(list(plot=s,vp=grid::viewport(x=mm(105),y=mm(297-y-z$height/2),
+                                                 width=mm(170),height=mm(z$height))))
+               advance(z$height+1)
+             },
+             coverage={
+               space(8)
+               box(20,y,170,1.8,line)
+               box(20,y,170*s,1.8,accent)
+               advance(5)
+             },
+             caption={fig <- fig+1L; para(paste("Figure",fig," ",s),8.5,muted)}
+      )
+    }
+    # Sommaire cliquable. Les numéros sont connus après placement des tableaux et figures.
+    for (i in seq_along(menu)) {
+      j <- (i-1L)%%per_page
+      if (j==0L) {
+        page <- toc[(i-1L)%/%per_page+1L]
+        y <- 26
+        title(if (i==1L) "Sommaire" else "Sommaire (suite)")
+      }
+      entry <- menu[[i]]
+      major <- entry$chapter
+      ht <- if (major) 11 else 7.5
+      if (major) {
+        box(20,y,170,ht,sky)
+        box(20,y,1,ht,blue)
+      } else box(24,y+ht-.18,166,.14,line)
+      pos <- y+if (major) 3.0 else 1.5
+      label(entry$num,if (major) 23.5 else 26,pos,if (major) 10 else 8.8,blue,TRUE)
+      lines <- wrap(entry$name,135,if (major) 10 else 9.1,major)
+      label(if (length(lines)>1) paste0(lines[1],"…") else lines[1],39,pos,
+            if (major) 10 else 9.1,ink,major)
+      label(entry$page,186.5,pos,9,blue,TRUE,"right")
+      add(list(dest=entry$page,top=y,depth=ht,anchor=entry$top))
+      advance(ht)
+    }
+    for (sheet in pages) {
+      grid::grid.newpage()
+      for (g in sheet) {
+        if (grid::is.grob(g)) grid::grid.draw(g)
+        else if (!is.null(g$panel) || !is.null(g$dest)) next
+        else if (!is.null(g$plot)) print(g$plot,newpage=FALSE,vp=g$vp)
+        else grid::grid.raster(read_image(g$file),x=mm(g$x),y=mm(297-g$top),
+                               width=mm(g$w),height=mm(g$h),just=c("left","top"))
+      }
+    }
+    grDevices::dev.off(id)
+    on.exit(NULL)
+    if (!is.null(book)) book$finish(background,pages)
+    invisible(NULL)
+  }
+  
+  # Assemble les exports locaux de grDevices::pdf et cairo_pdf. Seules les
+  # ressources graphiques atteignables sont reprises. Les flux de dessin, les
+  # polices et les images sont copiés tels quels, sans conversion en pixels.
+  pdf_book <- function(con) {
+    offsets <- numeric()
+    emit <- function(x) writeBin(if (is.raw(x)) x else charToRaw(x),con)
+    tell <- function() seek(con,rw="write")
+    emit("%PDF-1.7\n")
+    emit(as.raw(c(37,226,227,207,211,10)))
+    put <- function(dict, bytes=NULL) {
+      id <- length(offsets)+1L
+      offsets[id] <<- tell()
+      emit(paste0(id," 0 obj\n",dict,"\n"))
+      if (!is.null(bytes)) {
+        emit("stream\n")
+        emit(bytes)
+        emit("\nendstream\n")
+      }
+      emit("endobj\n")
+      id
+    }
+    one <- function(x,pattern) {
+      m <- regmatches(x,regexec(pattern,x,perl=TRUE))[[1L]]
+      if (length(m)<2L) stop("Structure PDF non reconnue.")
+      m[2L]
+    }
+    integers <- function(x) as.integer(strsplit(trimws(x),"\\s+",perl=TRUE)[[1L]])
+    refs <- function(x) gregexpr("(?<![[:alnum:].])[1-9][0-9]*(?=\\s+0\\s+R\\b)",x,perl=TRUE)
+    # Les graphiques rejoués par R peuvent contenir plusieurs standards sur
+    # la même page. Lire les titres des tracés avant de se fier au nom du PDF.
+    standards <- function(bytes,header) tryCatch({
+      if (grepl("/FlateDecode",header,fixed=TRUE)) bytes <- memDecompress(bytes,"gzip")
+      lines <- strsplit(rawToChar(bytes),"\n",fixed=TRUE)[[1L]]
+      lines <- gsub("\\) +[-0-9.]+ +\\(","",lines,useBytes=TRUE)
+      pat <- ".*\\(Standard *: *(.+) - (After Peak Picking|After Alignment|Grouping)\\).*"
+      take <- grep(pat,lines,value=TRUE,useBytes=TRUE)
+      unique(sub(pat,"\\1",take,useBytes=TRUE))
+    },error=function(e) NULL)
+    import <- function(path,standard=FALSE) {
+      buf <- readBin(path,"raw",n=file.size(path))
+      stopifnot(length(buf)>32L,rawToChar(buf[1:5])=="%PDF-",
+                length(grepRaw("%%EOF",utils::tail(buf,64L),fixed=TRUE))>0L)
+      # Les deux périphériques écrivent des objets de génération 0 séparés par LF.
+      # Vérifier les longueurs avant de copier un flux binaire.
+      ends <- grepRaw("\nendobj\n",buf,fixed=TRUE,all=TRUE)
+      first <- grepRaw("\n",buf[1:32],fixed=TRUE,all=TRUE)[2]+1L
+      starts <- c(first,utils::head(ends,-1L)+8L)
+      stopifnot(length(ends)>0L,all(starts<ends))
+      dict <- character()
+      data <- list()
+      for (k in seq_along(ends)) {
+        x <- buf[starts[k]:(ends[k]-1L)]
+        eol <- match(as.raw(10),x)
+        key <- one(rawToChar(x[seq_len(eol)]),"^([0-9]+) 0 obj[[:space:]]")
+        if (key %in% names(dict)) stop("Objet PDF dupliqué.")
+        s <- grepRaw("\nstream\n",x,fixed=TRUE)
+        if (length(s)) {
+          stopifnot(rawToChar(utils::tail(x,9L))=="endstream")
+          data[[key]] <- x[(s+8L):(length(x)-9L)]
+          x <- x[seq_len(s-1L)]
+        }
+        dict[key] <- trimws(rawToChar(x[-seq_len(nchar(key)+6L)]))
+      }
+      for (key in names(data)) {
+        s <- one(dict[[key]],"/Length\\s+(\\d+(?:\\s+0\\s+R)?)\\b")
+        n <- as.numeric(if (endsWith(s,"R")) dict[[sub("\\s.*","",s)]] else s)
+        bytes <- data[[key]]
+        stopifnot(is.finite(n),n>=0,
+                  length(bytes)==n || (length(bytes)==n+1 && bytes[n+1]==as.raw(10)))
+        data[[key]] <- bytes[seq_len(n)]
+      }
+      # Cairo 1.18 regroupe certains dictionnaires dans des flux compressés.
+      for (key in names(dict)[grepl("/Type\\s*/ObjStm\\b",dict)]) {
+        header <- dict[[key]]
+        stopifnot(grepl("/FlateDecode",header,fixed=TRUE))
+        decoded <- memDecompress(data[[key]],type="gzip")
+        n <- as.integer(one(header,"/N\\s+(\\d+)"))
+        a <- as.integer(one(header,"/First\\s+(\\d+)"))
+        stopifnot(a>0L,a<length(decoded))
+        index <- integers(rawToChar(decoded[seq_len(a)]))
+        stopifnot(length(index)==2*n,n>0)
+        ids <- as.character(index[seq(1L,2*n,by=2L)])
+        pos <- c(a+index[seq(2L,2*n,by=2L)],length(decoded))
+        stopifnot(all(diff(pos)>0L),!any(ids %in% names(dict)))
+        for (i in seq_len(n)) dict[ids[i]] <- trimws(rawToChar(decoded[(pos[i]+1L):pos[i+1L]]))
+      }
+      stopifnot(any(grepl("/Producer\\s*\\((R [0-9]|cairo )",dict,perl=TRUE)))
+      tree <- dict[grepl("/Type\\s*/Pages\\b",dict)]
+      stopifnot(length(tree)==1L)
+      kids <- one(tree,"/Kids\\s*\\[([^]]+)\\]")
+      pages <- regmatches(kids,refs(kids))[[1L]]
+      stopifnot(length(pages)>0L,length(pages)==as.integer(one(tree,"/Count\\s+(\\d+)")))
+      panels <- lapply(pages,function(i) {
+        p <- dict[[i]]
+        stopifnot(!grepl("/(Rotate|CropBox|UserUnit)\\b",p))
+        box <- as.numeric(strsplit(trimws(one(paste(p,tree),"/MediaBox\\s*\\[([^]]+)\\]")),"\\s+")[[1L]])
+        stopifnot(length(box)==4L,all(is.finite(box)),all(box[1:2]==0),all(box[3:4]>0))
+        stream <- one(p,"/Contents\\s+(\\d+)\\s+0\\s+R")
+        res <- one(p,"/Resources\\s+(\\d+)\\s+0\\s+R")
+        stopifnot(!is.null(data[[stream]]),startsWith(dict[[stream]],"<<"))
+        extra <- if (grepl("/Group\\s*<<",p)) one(p,"(/Group\\s*<<[^<>]+>>)") else ""
+        form <- paste0("<< /Type /XObject /Subtype /Form /BBox [0 0 ",
+                       box[3]," ",box[4],"] /Resources ",res," 0 R ",extra," ")
+        dict[stream] <<- paste0(form,substring(dict[[stream]],3))
+        list(id=stream,w=box[3],h=box[4],
+             standards=if (standard) standards(data[[stream]],dict[[stream]]))
+      })
+      # Résoudre les références indirectes avant toute écriture dans le rapport.
+      used <- unique(vapply(panels,function(p) p$id,""))
+      pending <- used
+      while (length(pending)) {
+        stopifnot(all(pending %in% names(dict)))
+        fields <- dict[pending]
+        if (any(grepl("/(JavaScript|JS|OpenAction|Launch|EmbeddedFile|URI|AA)\\b",fields)))
+          stop("Objet non graphique.")
+        pending <- setdiff(unlist(regmatches(fields,refs(fields)),use.names=FALSE),used)
+        used <- c(used,pending)
+      }
+      map <- stats::setNames(length(offsets)+seq_along(used),used)
+      fields <- dict[used]
+      at <- refs(fields)
+      regmatches(fields,at) <- lapply(regmatches(fields,at),function(v) as.character(map[v]))
+      for (k in used) put(fields[[k]],data[[k]])
+      lapply(panels,function(p) {p$id <- map[[p$id]]; p})
+    }
+    finish <- function(path,layout) {
+      # Le fond contient le texte, les tableaux et les graphiques de synthèse.
+      base_pages <- import(path)
+      stopifnot(length(layout)==length(base_pages))
+      parent <- length(offsets)+1L
+      ids <- parent+2L*seq_along(layout)
+      put(sprintf("<< /Type /Pages /Count %d /Kids [ %s ] >>",length(ids),paste(ids,"0 R",collapse=" ")))
+      pt <- 72/25.4
+      num <- function(x) paste(formatC(x,digits=6,format="f",decimal.mark="."),collapse=" ")
+      for (i in seq_along(layout)) {
+        bg <- base_pages[[i]]
+        forms <- paste("/Fond",bg$id,"0 R")
+        draw <- "q /Fond Do Q"
+        links <- character()
+        for (g in layout[[i]]) {
+          if (!is.null(g$panel)) {
+            p <- g$panel
+            name <- paste0("/Graph",p$id)
+            forms <- paste(forms,name,p$id,"0 R")
+            scale <- pt*g$w/p$w
+            matrix <- num(c(scale,0,0,scale,pt*g$x,bg$h-pt*(g$top+g$h)))
+            draw <- paste(draw,"q",matrix,"cm",name,"Do Q")
+          } else if (!is.null(g$dest)) {
+            rect <- num(c(20*pt,bg$h-pt*(g$top+g$depth),190*pt,bg$h-pt*g$top))
+            links <- c(links,sprintf(paste0("<< /Type /Annot /Subtype /Link /Rect [%s] ",
+                                            "/Border [0 0 0] /Dest [%d 0 R /XYZ 0 %d null] >>"),rect,ids[g$dest],as.integer(bg$h-max(0,g$anchor-12)*pt)))
+          }
+        }
+        cmd <- put(sprintf("<< /Length %d >>",nchar(draw,type="bytes")),charToRaw(draw))
+        ann <- if (length(links)) paste("/Annots [",paste(links,collapse=" "),"]") else ""
+        id <- put(sprintf(paste0("<< /Type /Page /Parent %d 0 R /MediaBox [0 0 %s] ",
+                                 "/Resources << /XObject << %s >> >> /Contents %d 0 R %s >>"),
+                          parent,num(c(bg$w,bg$h)),forms,cmd,ann))
+        stopifnot(id==ids[i])
+      }
+      root <- put(sprintf("<< /Type /Catalog /Pages %d 0 R >>",parent))
+      xref <- tell()
+      size <- length(offsets)+1L
+      emit(sprintf("xref\n0 %d\n0000000000 65535 f \n",size))
+      emit(paste0(sprintf("%010.0f 00000 n \n",offsets),collapse=""))
+      emit(sprintf("trailer\n<< /Size %d /Root %d 0 R >>\nstartxref\n%.0f\n%%%%EOF\n",size,root,xref))
+    }
+    list(import=import,finish=finish)
+  }
+  
+  # En mode auto uniquement, utiliser le convertisseur local s’il existe déjà.
+  convert_pdf <- function(file) {
+    prefix <- tools::file_path_sans_ext(file)
+    status <- tryCatch(system2(converter, c("-png","-scale-to","2100",file,prefix),
+                               stdout=FALSE, stderr=FALSE), error=function(e) 1L)
+    if (status==0L) {
+      paths <- list.files(pattern=paste0("^",prefix,"-[0-9]+[.]png$"))
+      paths[order(as.integer(sub("^.*-([0-9]+)[.]png$","\\1",paths)))]
+    }
+  }
+  
+  compose <- function() {
+    version <- suppressWarnings(system2(xe,"--version",stdout=TRUE,stderr=TRUE))
+    if (!length(version) || !is.null(attr(version,"status"))) stop("Impossible de lancer XeLaTeX.")
+    if (any(grepl("MiKTeX",version,ignore.case=TRUE)))
+      safe_flags <<- c("--disable-installer","--disable-write18")
+    render_body(spec, native=FALSE)
+    # Trois passes pour stabiliser pages, liens et renvois dans le sommaire.
+    for (pass in seq_len(3L)) compile("Rapport.tex")
+    if (!isTRUE(pages_pdf("Rapport.pdf") >= 2L)) stop("Rendu XeLaTeX incomplet.")
+    TRUE
+  }
+  safe_flags <- "-no-shell-escape"
+  complete <- nzchar(xe) && tryCatch(compose(),error=function(e) {
+    if (engine=="xelatex") stop(e)
+    message("Rendu XeLaTeX indisponible. Repli sur R. ",conditionMessage(e))
+    FALSE
+  })
+  if (!complete) {
+    # Dossier temporaire exclusivement. Fermer le flux avant la copie sous Windows.
+    con <- file("Rapport_R.pdf","wb")
+    book <- pdf_book(con)
+    tryCatch(render_body(spec,native=TRUE),finally=close(con))
+  }
+  pdf_file <- if (complete) "Rapport.pdf" else "Rapport_R.pdf"
+  if (!isTRUE(file.size(pdf_file)>0) || !file.copy(pdf_file,output,overwrite=FALSE))
+    stop("Le PDF n’a pas pu être enregistré dans Results.")
+  message("Rapport créé dans ",output)
+  invisible(output)
+}
